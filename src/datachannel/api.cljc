@@ -528,6 +528,16 @@
                                   :network-out (if abort-pkt [abort-pkt] [])
                                   :app-events [{:type :on-close :cause :reaper-timeout}]}))
                              @(:callbacks child))))
+          #?(:cljs
+             (do
+               (when-not (:shared-channel? child)
+                 (when-let [^js ch (some-> (:channel child) deref)]
+                   (when (and (fn? (.-destroy ch)) (not (.-destroyed ch)))
+                     (.destroy ch))))
+               (when-let [da (:deframer-atom child)]
+                 (reset! da nil))
+               (when-let [cb (:callbacks child)]
+                 (reset! cb {}))))
           (catch #?(:clj Exception :cljs :default) _ nil))))))
 
 #?(:clj
