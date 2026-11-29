@@ -1278,41 +1278,56 @@
                    (recur)))))
            reassemble-and-enqueue-hs!
            (fn [^js frag out-packets-atom app-chunks-atom]
-             (loop [off 0]
-               (when (<= (+ off 12) (.-length frag))
-                 (let [msg-type (.readUInt8 frag off)
-                       total-len (.readUIntBE frag (+ off 1) 3)
-                       msg-seq (.readUInt16BE frag (+ off 4))
-                       frag-off (.readUIntBE frag (+ off 6) 3)
-                       frag-len (.readUIntBE frag (+ off 9) 3)
-                       chunk (.subarray frag (+ off 12) (+ off 12 frag-len))]
-                   (if (and (zero? frag-off) (= frag-len total-len))
-                     (swap! st-atom assoc-in [:pending-hs msg-seq]
-                            {:msg-type msg-type
-                             :msg-seq msg-seq
-                             :body chunk
-                             :full-hs (wrap-dtls-handshake msg-type msg-seq chunk)})
-                     (let [cur-entry (or (get-in @st-atom [:frag-cache msg-seq])
-                                         {:msg-type msg-type
-                                          :total-len total-len
-                                          :buf (js/Buffer.alloc total-len)
-                                          :received 0})
-                           _ (.copy chunk (:buf cur-entry) frag-off)
-                           new-rec (+ (:received cur-entry) (.-length chunk))]
-                       (if (>= new-rec total-len)
-                         (let [body (:buf cur-entry)]
-                           (swap! st-atom
-                                  (fn [s]
-                                    (-> s
-                                        (update :frag-cache dissoc msg-seq)
-                                        (assoc-in [:pending-hs msg-seq]
-                                                  {:msg-type msg-type
-                                                   :msg-seq msg-seq
-                                                   :body body
-                                                   :full-hs (wrap-dtls-handshake msg-type msg-seq body)})))))
-                         (swap! st-atom assoc-in [:frag-cache msg-seq]
-                                (assoc cur-entry :received new-rec)))))
-                   (recur (+ off 12 frag-len)))))
+             (let [max-hs-msg-bytes 65536
+                   max-frag-cache-entries 32]
+               (loop [off 0]
+                 (when (<= (+ off 12) (.-length frag))
+                   (let [msg-type (.readUInt8 frag off)
+                         total-len (.readUIntBE frag (+ off 1) 3)
+                         msg-seq (.readUInt16BE frag (+ off 4))
+                         frag-off (.readUIntBE frag (+ off 6) 3)
+                         frag-len (.readUIntBE frag (+ off 9) 3)
+                         valid-bounds? (and (<= 0 total-len max-hs-msg-bytes)
+                                            (>= frag-off 0)
+                                            (>= frag-len 0)
+                                            (<= (+ frag-off frag-len) total-len)
+                                            (<= (+ off 12 frag-len) (.-length frag)))]
+                     (if-not valid-bounds?
+                       (swap! st-atom update :frag-cache-dropped (fnil inc 0))
+                       (let [chunk (.from js/Buffer (.subarray frag (+ off 12) (+ off 12 frag-len)))]
+                         (if (and (zero? frag-off) (= frag-len total-len))
+                           (swap! st-atom assoc-in [:pending-hs msg-seq]
+                                  {:msg-type msg-type
+                                   :msg-seq msg-seq
+                                   :body chunk
+                                   :full-hs (wrap-dtls-handshake msg-type msg-seq chunk)})
+                           (let [existing (get-in @st-atom [:frag-cache msg-seq])
+                                 cache-full? (and (nil? existing)
+                                                  (>= (count (:frag-cache @st-atom)) max-frag-cache-entries))]
+                             (if cache-full?
+                               (swap! st-atom update :frag-cache-dropped (fnil inc 0))
+                               (let [cur-entry (or existing
+                                                   {:msg-type msg-type
+                                                    :total-len total-len
+                                                    :buf (js/Buffer.alloc total-len)
+                                                    :received 0})
+                                     _ (.copy chunk (:buf cur-entry) frag-off)
+                                     new-rec (+ (:received cur-entry) (.-length chunk))]
+                                 (if (>= new-rec total-len)
+                                   (let [body (:buf cur-entry)]
+                                     (swap! st-atom
+                                            (fn [s]
+                                              (-> s
+                                                  (update :frag-cache dissoc msg-seq)
+                                                  (assoc-in [:pending-hs msg-seq]
+                                                            {:msg-type msg-type
+                                                             :msg-seq msg-seq
+                                                             :body body
+                                                             :full-hs (wrap-dtls-handshake msg-type msg-seq body)})))))
+                                   (swap! st-atom assoc-in [:frag-cache msg-seq]
+                                          (assoc cur-entry :received new-rec)))))))))
+                     (when valid-bounds?
+                       (recur (+ off 12 frag-len)))))))
              (drain-ordered-hs! out-packets-atom app-chunks-atom))]
        (NodeDtlsEngine. st-atom build-client-hello! reassemble-and-enqueue-hs! process-epoch1-record!))))
 

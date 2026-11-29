@@ -1193,7 +1193,11 @@
                            (.on client-sock "error"
                                 (fn [_]
                                   (swap! routing-table dissoc client-sock)
-                                  (reset! (:running child-node) false)))))))
+                                  (reset! (:running child-node) false)
+                                  (reset! deframer-atom nil)
+                                  (reset! (:callbacks child-node) {})
+                                  (when (and (.-destroy client-sock) (not (.-destroyed client-sock)))
+                                    (try (.destroy client-sock) (catch :default _ nil)))))))))
              listener-node {:opts opts
                             :tcp? true
                             :running running

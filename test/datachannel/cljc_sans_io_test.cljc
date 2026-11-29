@@ -733,3 +733,89 @@
           (is (= {"host-ans.local" "10.0.0.1"
                   "host-add.local" "10.0.0.2"}
                  (:resolved res))))))))
+
+#?(:cljs
+   (deftest test-reap-expired-children-destroys-non-shared-tcp-socket
+     (testing "Axiom L2 / BIP-027 S6.4 Fix #4: reap-expired-children! destroys non-shared TCP sockets, preserves shared UDP sockets, and clears deframer-atom & callbacks"
+       (let [now 1000000
+             tcp-destroyed? (atom false)
+             udp-destroyed? (atom false)
+             active-destroyed? (atom false)
+             tcp-close-evts (atom [])
+             make-mock-sock (fn [flag-atom]
+                              #js {:destroyed false
+                                   :destroy (fn []
+                                              (reset! flag-atom true))})
+             tcp-deframer (atom (b/utf8->bytes "stale-buffered-frame"))
+             tcp-callbacks (atom {:on-close (fn [ev] (swap! tcp-close-evts conj ev))})
+             udp-callbacks (atom {:on-close (fn [_] nil)})
+             routing-table (atom {:stale-tcp {:running (atom true)
+                                              :shared-channel? false
+                                              :channel (atom (make-mock-sock tcp-destroyed?))
+                                              :deframer-atom tcp-deframer
+                                              :callbacks tcp-callbacks
+                                              :state-atom (atom {:state :connected
+                                                                 :ice-connection-state :connected
+                                                                 :last-stun-received (- now 65000)})}
+                                  :stale-udp {:running (atom true)
+                                              :shared-channel? true
+                                              :channel (atom (make-mock-sock udp-destroyed?))
+                                              :callbacks udp-callbacks
+                                              :state-atom (atom {:state :connected
+                                                                 :ice-connection-state :connected
+                                                                 :last-stun-received (- now 65000)})}
+                                  :healthy   {:running (atom true)
+                                              :shared-channel? false
+                                              :channel (atom (make-mock-sock active-destroyed?))
+                                              :callbacks (atom {:on-close (fn [_] nil)})
+                                              :state-atom (atom {:state :connected
+                                                                 :ice-connection-state :connected
+                                                                 :last-stun-received now})}})]
+         (api/reap-expired-children! routing-table now)
+         (is (= #{:healthy} (set (keys @routing-table)))
+             "Both stale entries must be removed; healthy entry must remain")
+         (is (true? @tcp-destroyed?)
+             "Non-shared TCP child socket MUST be destroyed on reap")
+         (is (false? @udp-destroyed?)
+             "Shared UDP listener socket MUST NOT be destroyed on child reap")
+         (is (false? @active-destroyed?)
+             "Healthy active child socket MUST NOT be destroyed")
+         (is (nil? @tcp-deframer)
+             "Reaped TCP child :deframer-atom MUST be cleared to nil")
+         (is (= {} @tcp-callbacks)
+             "Reaped TCP child :callbacks MUST be cleared")
+         (is (= 1 (count @tcp-close-evts))
+             "Reaped TCP child must deliver :on-close before clearing callbacks")))))
+
+#?(:cljs
+   (deftest test-dtls-frag-cache-caps-untrusted-wire-length-and-entries
+     (testing "BIP-028 Phase 0: DTLS :frag-cache rejects untrusted >64 KiB total-len and enforces max 32 entries"
+       (let [cert (dtls/generate-cert)
+             ctx (dtls/create-ssl-context (:cert cert) (:key cert))
+             eng (dtls/create-engine ctx false)
+             st-atom (.-st-atom eng)
+             reassemble! (.-reassemble-and-enqueue-hs! eng)
+             out-packets (atom [])
+             app-chunks (atom [])
+             make-hs-frag (fn [msg-type total-len msg-seq frag-off payload-len]
+                            (let [buf (.alloc js/Buffer (+ 12 payload-len) 0)]
+                              (.writeUInt8 buf msg-type 0)
+                              (.writeUIntBE buf total-len 1 3)
+                              (.writeUInt16BE buf msg-seq 4)
+                              (.writeUIntBE buf frag-off 6 3)
+                              (.writeUIntBE buf payload-len 9 3)
+                              buf))
+             ;; 1. Malicious 16 MiB total-len fragment MUST be rejected without allocating
+             bomb (make-hs-frag 1 16000000 1 0 16)]
+         (reassemble! bomb out-packets app-chunks)
+         (is (empty? (:frag-cache @st-atom))
+             "Oversized 16 MiB DTLS fragment MUST NOT be admitted into :frag-cache")
+         (is (pos? (long (or (:frag-cache-dropped @st-atom) 0)))
+             "Oversized DTLS fragment drop MUST be counted in :frag-cache-dropped")
+         ;; 2. Flood 50 distinct fragmented msg-seqs (1000 bytes each, 10 bytes delivered)
+         (doseq [seq-num (range 10 60)]
+           (reassemble! (make-hs-frag 1 1000 seq-num 0 10) out-packets app-chunks))
+         (is (<= (count (:frag-cache @st-atom)) 32)
+             ":frag-cache MUST be capped at <= 32 concurrent entries")
+         (is (>= (long (or (:frag-cache-dropped @st-atom) 0)) 19)
+             "Overflowing :frag-cache entries MUST be counted in :frag-cache-dropped")))))
