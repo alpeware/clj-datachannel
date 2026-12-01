@@ -554,8 +554,10 @@
                            (min local-max (long remote-max))
                            local-max))
      :a-rwnd (long (get options :a-rwnd default-max-message-size))
-     :max-queue-size (get options :max-queue-size)
-     :max-receive-queue-size (get options :max-receive-queue-size)
+     :max-queue-size (or (get options :max-queue-size) (* 2 1024 1024))
+     :max-receive-queue-size (or (get options :max-receive-queue-size) (* 2 1024 1024))
+     :max-pre-established-queue-size (or (get options :max-pre-established-queue-size) 65536)
+     :reject-send-before-established? (boolean (get options :reject-send-before-established? false))
      :dtls/engine engine}))
 
 (declare send-data)
@@ -605,86 +607,143 @@
   "Accepts user application bytes, calculating fragmentation thresholds based on MTU, wrapping the sequence in correctly flagged SCTP DATA chunks, and enqueuing them to a stream's send queue."
   [state payload stream-id protocol now-ms]
   (let [len (b/blength payload)
-        max-size (get state :max-message-size default-max-message-size)]
+        max-size (get state :max-message-size default-max-message-size)
+        conn-state (:state state)
+        is-established? (= conn-state :established)
+        closed-like? (contains? #{:closed :shutdown-pending :shutdown-sent :shutdown-received :shutdown-ack-sent} conn-state)
+        old-q (get-in state [:streams stream-id :send-queue] [])
+        old-buffered (reduce + (map #(b/blength (:payload (:chunk %))) old-q))
+        pre-est-cap (long (or (:max-pre-established-queue-size state) 65536))
+        reject-pre-est? (and (not is-established?)
+                             (not= protocol :webrtc/dcep)
+                             (or closed-like?
+                                 (true? (:reject-send-before-established? state))
+                                 (> (+ old-buffered len) pre-est-cap)))]
     (when (zero? len)
       (throw (ex-info "Cannot send empty message" {:type :empty-payload})))
     (when (> len max-size)
       (throw (ex-info "Cannot send too large message" {:type :too-large})))
-    (let [max-queue-size (get state :max-queue-size)
-          old-q (get-in state [:streams stream-id :send-queue] [])
-          old-buffered (reduce + (map #(b/blength (:payload (:chunk %))) old-q))]
-      (when (and max-queue-size (> (+ old-buffered len) max-queue-size))
-        (throw (ex-info "Queue limit reached" {:type :queue-limit-reached}))))
-    (let [_ver-tag (:remote-ver-tag state)
-          channel-opts (get-in state [:data-channels stream-id])
-          ordered? (if (some? channel-opts) (:ordered channel-opts) true)
-          ssn (if ordered? (get-in state [:streams stream-id :next-tx-ssn] 0) 0)
-          mtu (get state :mtu 1200)
-          max-payload-per-chunk (- mtu 16)
-          is-established? (= (:state state) :established)
-          fragments (if (<= len max-payload-per-chunk)
-                      [payload]
-                      (loop [offset 0
-                             frags []]
-                        (if (>= offset len)
-                          frags
-                          (let [frag-len (min max-payload-per-chunk (- len offset))
-                                frag (b/bslice payload offset (+ offset frag-len))]
-                            (recur (+ offset frag-len) (conj frags frag))))))
-          old-q (get-in state [:streams stream-id :send-queue] [])
-          old-buffered (reduce + (map #(b/blength (:payload (:chunk %))) old-q))
-          result (loop [remaining-frags fragments
-                        current-state state
-                        current-tsn (or (:next-tsn state) 0)
-                        idx 0]
-                   (if (empty? remaining-frags)
-                     (let [s1 (-> current-state
-                                  (assoc :next-tsn current-tsn)
-                                  (cond-> ordered? (assoc-in [:streams stream-id :next-tx-ssn] (bit-and (inc (long ssn)) 0xFFFF))))
-                           interval (get s1 :heartbeat-interval 30000)
-                           s2 (if (and (pos? interval) (contains? (:timers s1) :sctp/t-heartbeat))
-                                (assoc-in s1 [:timers :sctp/t-heartbeat] {:expires-at (+ now-ms interval)})
-                                s1)
-                           s3 (-> s2
-                                  (update-in [:metrics :unacked-data] (fnil + 0) (reduce + (map #(+ 16 (b/blength %)) fragments)))
-                                  (cond-> is-established?
-                                    (update-in [:metrics :tx-bytes] (fnil + 0) len)))
-                           s4 (if (and is-established? (nil? (get-in s3 [:timers :sctp/t3-rtx])))
-                                (assoc-in s3 [:timers :sctp/t3-rtx] {:expires-at (+ now-ms 1000) :delay 1000})
-                                s3)]
-                       (if is-established?
-                         (packetize s4 [] now-ms)
-                         {:new-state s4 :network-out [] :app-events []}))
-                     (let [frag (first remaining-frags)
-                           total-frags (count fragments)
-                           flags (if (= total-frags 1) 3
-                                     (cond
-                                       (= idx 0) 2
-                                       (= idx (dec total-frags)) 1
-                                       :else 0))
-                           final-flags (if ordered? flags (bit-or flags 4))
-                           data-chunk {:type :data
-                                       :flags final-flags
-                                       :tsn current-tsn
-                                       :stream-id stream-id
-                                       :seq-num ssn
-                                       :protocol protocol
-                                       :payload frag}
-                           queue-item {:tsn current-tsn
-                                       :chunk data-chunk
-                                       :enqueued-at now-ms
-                                       :sent-at now-ms
-                                       :retries 0
-                                       :sent? false
-                                       :max-packet-life-time (:max-packet-life-time channel-opts)
-                                       :max-retransmits (:max-retransmits channel-opts)}
-                           new-state (assoc-in current-state [:streams stream-id :send-queue]
-                                               (conj (get-in current-state [:streams stream-id :send-queue] []) queue-item))]
-                       (recur (rest remaining-frags) new-state (bit-and (inc (long current-tsn)) 0xFFFFFFFF) (inc idx)))))
-          new-q (get-in (:new-state result) [:streams stream-id :send-queue] [])
-          new-buffered (reduce + (map #(b/blength (:payload (:chunk %))) new-q))
-          high-threshold (get state :buffered-amount-high-threshold 1048576)
-          app-events (if (and (<= old-buffered high-threshold) (> new-buffered high-threshold))
-                       (conj (:app-events result []) {:type :on-buffered-amount-high :stream-id stream-id})
-                       (:app-events result []))]
-      (assoc result :app-events app-events))))
+    (if reject-pre-est?
+      (let [reason (if closed-like? :send-rejected-closed :send-rejected-not-established)]
+        {:new-state (update-in state [:metrics reason] (fnil inc 0))
+         :network-out []
+         :app-events [{:type :on-diagnose
+                       :reason reason
+                       :state conn-state
+                       :stream-id stream-id}]})
+      (do
+        (let [max-queue-size (get state :max-queue-size)]
+          (when (and max-queue-size (> (+ old-buffered len) max-queue-size))
+            (throw (ex-info "Queue limit reached" {:type :queue-limit-reached}))))
+        (let [_ver-tag (:remote-ver-tag state)
+              channel-opts (get-in state [:data-channels stream-id])
+              ordered? (if (some? channel-opts) (:ordered channel-opts) true)
+              ssn (if ordered? (get-in state [:streams stream-id :next-tx-ssn] 0) 0)
+              mtu (get state :mtu 1200)
+              max-payload-per-chunk (- mtu 16)
+              fragments (if (<= len max-payload-per-chunk)
+                          [payload]
+                          (loop [offset 0
+                                 frags []]
+                            (if (>= offset len)
+                              frags
+                              (let [frag-len (min max-payload-per-chunk (- len offset))
+                                    frag (b/bslice payload offset (+ offset frag-len))]
+                                (recur (+ offset frag-len) (conj frags frag))))))
+              old-q (get-in state [:streams stream-id :send-queue] [])
+              old-buffered (reduce + (map #(b/blength (:payload (:chunk %))) old-q))
+              result (loop [remaining-frags fragments
+                            current-state state
+                            current-tsn (or (:next-tsn state) 0)
+                            idx 0]
+                       (if (empty? remaining-frags)
+                         (let [s1 (-> current-state
+                                      (assoc :next-tsn current-tsn)
+                                      (cond-> ordered? (assoc-in [:streams stream-id :next-tx-ssn] (bit-and (inc (long ssn)) 0xFFFF))))
+                               interval (get s1 :heartbeat-interval 30000)
+                               s2 (if (and (pos? interval) (contains? (:timers s1) :sctp/t-heartbeat))
+                                    (assoc-in s1 [:timers :sctp/t-heartbeat] {:expires-at (+ now-ms interval)})
+                                    s1)
+                               s3 (-> s2
+                                      (update-in [:metrics :unacked-data] (fnil + 0) (reduce + (map #(+ 16 (b/blength %)) fragments)))
+                                      (cond-> is-established?
+                                        (update-in [:metrics :tx-bytes] (fnil + 0) len)))
+                               s4 (if (and is-established? (nil? (get-in s3 [:timers :sctp/t3-rtx])))
+                                    (assoc-in s3 [:timers :sctp/t3-rtx] {:expires-at (+ now-ms 1000) :delay 1000})
+                                    s3)]
+                           (if is-established?
+                             (packetize s4 [] now-ms)
+                             {:new-state s4 :network-out [] :app-events []}))
+                         (let [frag (first remaining-frags)
+                               total-frags (count fragments)
+                               flags (if (= total-frags 1) 3
+                                         (cond
+                                           (= idx 0) 2
+                                           (= idx (dec total-frags)) 1
+                                           :else 0))
+                               final-flags (if ordered? flags (bit-or flags 4))
+                               data-chunk {:type :data
+                                           :flags final-flags
+                                           :tsn current-tsn
+                                           :stream-id stream-id
+                                           :seq-num ssn
+                                           :protocol protocol
+                                           :payload frag}
+                               queue-item {:tsn current-tsn
+                                           :chunk data-chunk
+                                           :enqueued-at now-ms
+                                           :sent-at now-ms
+                                           :retries 0
+                                           :sent? false
+                                           :max-packet-life-time (:max-packet-life-time channel-opts)
+                                           :max-retransmits (:max-retransmits channel-opts)}
+                               new-state (assoc-in current-state [:streams stream-id :send-queue]
+                                                   (conj (get-in current-state [:streams stream-id :send-queue] []) queue-item))]
+                           (recur (rest remaining-frags) new-state (bit-and (inc (long current-tsn)) 0xFFFFFFFF) (inc idx)))))
+              new-q (get-in (:new-state result) [:streams stream-id :send-queue] [])
+              new-buffered (reduce + (map #(b/blength (:payload (:chunk %))) new-q))
+              high-threshold (get state :buffered-amount-high-threshold 1048576)
+              app-events (if (and (<= old-buffered high-threshold) (> new-buffered high-threshold))
+                           (conj (:app-events result []) {:type :on-buffered-amount-high :stream-id stream-id})
+                           (:app-events result []))]
+          (assoc result :app-events app-events))))))
+
+(defn state-memory-attribution
+  "Pure memory-accounting helper returning exact buffered byte counts across SCTP
+   send/recv queues, retransmit items, and DTLS engine caches for BIP-028 `/statusz`."
+  [state]
+  (let [streams (vals (:streams state))
+        send-items (mapcat :send-queue streams)
+        recv-items (mapcat :recv-queue streams)
+        send-bytes (reduce (fn [acc item]
+                             (+ acc (long (if-let [p (get-in item [:chunk :payload])]
+                                            (b/blength p)
+                                            0))))
+                           0
+                           send-items)
+        retransmit-bytes (reduce (fn [acc item]
+                                   (if (:sent? item)
+                                     (+ acc (long (if-let [p (get-in item [:chunk :payload])]
+                                                    (b/blength p)
+                                                    0)))
+                                     acc))
+                                 0
+                                 send-items)
+        recv-bytes (reduce (fn [acc chunk]
+                             (+ acc (long (if-let [p (:payload chunk)]
+                                            (b/blength p)
+                                            0))))
+                           0
+                           recv-items)
+        dtls-attr (dtls/engine-memory-attribution (:dtls/engine state))
+        dtls-pending (long (or (:dtls-pending-bytes dtls-attr) 0))
+        dtls-frag (long (or (:dtls-frag-cache-bytes dtls-attr) 0))
+        total (+ send-bytes recv-bytes dtls-pending dtls-frag)]
+    {:send-queue-bytes send-bytes
+     :send-queue-count (count send-items)
+     :recv-queue-bytes recv-bytes
+     :recv-queue-count (count recv-items)
+     :retransmit-bytes retransmit-bytes
+     :dtls-pending-bytes dtls-pending
+     :dtls-frag-cache-bytes dtls-frag
+     :total-bytes total}))

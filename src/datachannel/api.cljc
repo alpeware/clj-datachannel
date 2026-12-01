@@ -456,6 +456,12 @@
       (doseq [[_ child] @rt-atom]
         (try (close! child) (catch #?(:clj Exception :cljs :default) _ nil)))
       (reset! rt-atom {}))
+    (when (and (:parent-routing-table node) (some? (:routing-key node)))
+      (swap! (:parent-routing-table node) dissoc (:routing-key node)))
+    (when-let [da (:deframer-atom node)]
+      (reset! da nil))
+    (when-let [cb (:callbacks node)]
+      (reset! cb {}))
     (when-not (:shared-channel? node)
       #?(:clj
          (do
@@ -528,16 +534,32 @@
                                   :network-out (if abort-pkt [abort-pkt] [])
                                   :app-events [{:type :on-close :cause :reaper-timeout}]}))
                              @(:callbacks child))))
-          #?(:cljs
-             (do
-               (when-not (:shared-channel? child)
-                 (when-let [^js ch (some-> (:channel child) deref)]
-                   (when (and (fn? (.-destroy ch)) (not (.-destroyed ch)))
-                     (.destroy ch))))
-               (when-let [da (:deframer-atom child)]
-                 (reset! da nil))
-               (when-let [cb (:callbacks child)]
-                 (reset! cb {}))))
+          #?(:clj
+             (when-not (:shared-channel? child)
+               (when-let [ch-atom (:channel child)]
+                 (when-let [^java.io.Closeable ch @ch-atom]
+                   (try
+                     (when (or (not (instance? java.nio.channels.Channel ch))
+                               (.isOpen ^java.nio.channels.Channel ch))
+                       (.close ch))
+                     (catch Exception _ nil)))
+                 (reset! ch-atom nil))
+               (when-let [sel-atom (:selector child)]
+                 (when-let [^Selector sel @sel-atom]
+                   (try
+                     (when (.isOpen sel)
+                       (.close sel))
+                     (catch Exception _ nil)))
+                 (reset! sel-atom nil)))
+             :cljs
+             (when-not (:shared-channel? child)
+               (when-let [^js ch (some-> (:channel child) deref)]
+                 (when (and (fn? (.-destroy ch)) (not (.-destroyed ch)))
+                   (.destroy ch)))))
+          (when-let [da (:deframer-atom child)]
+            (reset! da nil))
+          (when-let [cb (:callbacks child)]
+            (reset! cb {}))
           (catch #?(:clj Exception :cljs :default) _ nil))))))
 
 #?(:clj
@@ -567,37 +589,52 @@
                            (let [len (.remaining recv-buf)
                                  bytes-arr (byte-array len)]
                              (.get recv-buf bytes-arr)
-                             (let [child-node (or (get @routing-table sender-addr)
-                                                  (let [port (get opts :port 5000)
-                                                        new-node {:opts opts
-                                                                  :cert-data cert-data
-                                                                  :ice-creds ice-creds
-                                                                  :local-sdp-params {:port port
-                                                                                     :ice-ufrag (:ufrag ice-creds)
-                                                                                     :ice-pwd (:pwd ice-creds)
-                                                                                     :fingerprint (:fingerprint cert-data)
-                                                                                     :setup "passive"}
-                                                                  :running (atom true)
-                                                                  :state-atom (atom (dc/create-connection
-                                                                                     (merge opts
-                                                                                            {:cert-data cert-data
-                                                                                             :ice-ufrag (:ufrag ice-creds)
-                                                                                             :ice-pwd (:pwd ice-creds)})
-                                                                                     false))
-                                                                  :channel (atom channel)
-                                                                  :selector (atom selector)
-                                                                  :loop-future (atom nil)
-                                                                  :remote-addr (atom sender-addr)
-                                                                  :shared-channel? true
-                                                                  :callbacks (atom {})}]
-                                                    (swap! routing-table assoc sender-addr new-node)
-                                                    (when-let [cb (:on-connection listener-callbacks)]
-                                                      (cb new-node))
-                                                    new-node))]
-                               (apply-action! child-node
-                                              (fn [st]
-                                                (dc/handle-receive st bytes-arr now-ms sender-addr))
-                                              @(:callbacks child-node)))))))))))
+                             (let [max-children (long (get opts :max-children 256))
+                                   existing-child (get @routing-table sender-addr)
+                                   child-node (cond
+                                                (and existing-child @(:running existing-child))
+                                                existing-child
+
+                                                (>= (count @routing-table) max-children)
+                                                (do
+                                                  (when-let [dc-atom (:dropped-children listener-callbacks)]
+                                                    (swap! dc-atom inc))
+                                                  nil)
+
+                                                :else
+                                                (let [port (get opts :port 5000)
+                                                      new-node {:opts opts
+                                                                :cert-data cert-data
+                                                                :ice-creds ice-creds
+                                                                :local-sdp-params {:port port
+                                                                                   :ice-ufrag (:ufrag ice-creds)
+                                                                                   :ice-pwd (:pwd ice-creds)
+                                                                                   :fingerprint (:fingerprint cert-data)
+                                                                                   :setup "passive"}
+                                                                :running (atom true)
+                                                                :state-atom (atom (dc/create-connection
+                                                                                   (merge opts
+                                                                                          {:cert-data cert-data
+                                                                                           :ice-ufrag (:ufrag ice-creds)
+                                                                                           :ice-pwd (:pwd ice-creds)})
+                                                                                   false))
+                                                                :channel (atom channel)
+                                                                :selector (atom selector)
+                                                                :loop-future (atom nil)
+                                                                :remote-addr (atom sender-addr)
+                                                                :parent-routing-table routing-table
+                                                                :routing-key sender-addr
+                                                                :shared-channel? true
+                                                                :callbacks (atom {})}]
+                                                  (swap! routing-table assoc sender-addr new-node)
+                                                  (when-let [cb (:on-connection listener-callbacks)]
+                                                    (cb new-node))
+                                                  new-node))]
+                               (when child-node
+                                 (apply-action! child-node
+                                                (fn [st]
+                                                  (dc/handle-receive st bytes-arr now-ms sender-addr))
+                                                @(:callbacks child-node))))))))))))
              (doseq [[_ child-node] @routing-table]
                (let [current-state @(:state-atom child-node)]
                  (when-not (= (:state current-state) :closed)
@@ -660,36 +697,51 @@
                   (let [sender-addr {:ip (.-address rinfo) :port (.-port rinfo)}
                         sender-key (str (.-address rinfo) ":" (.-port rinfo))
                         now-ms (b/now-ms)
-                        child-node (or (get @routing-table sender-key)
-                                       (let [new-node {:opts opts
-                                                       :cert-data cert-data
-                                                       :ice-creds ice-creds
-                                                       :local-sdp-params {:port port
-                                                                          :ice-ufrag (:ufrag ice-creds)
-                                                                          :ice-pwd (:pwd ice-creds)
-                                                                          :fingerprint (:fingerprint cert-data)
-                                                                          :setup "passive"}
-                                                       :running (atom true)
-                                                       :state-atom (atom (dc/create-connection
-                                                                          (merge opts
-                                                                                 {:cert-data cert-data
-                                                                                  :ice-ufrag (:ufrag ice-creds)
-                                                                                  :ice-pwd (:pwd ice-creds)})
-                                                                          false))
-                                                       :channel (atom sock)
-                                                       :selector (atom nil)
-                                                       :loop-future (atom nil)
-                                                       :remote-addr (atom sender-addr)
-                                                       :shared-channel? true
-                                                       :callbacks (atom {})}]
-                                         (swap! routing-table assoc sender-key new-node)
-                                         (when-let [cb (:on-connection listener-callbacks)]
-                                           (cb new-node))
-                                         new-node))]
-                    (apply-action! child-node
-                                   (fn [st]
-                                     (dc/handle-receive st (js/Uint8Array. msg) now-ms sender-addr))
-                                   @(:callbacks child-node))))))
+                        max-children (long (get opts :max-children 256))
+                        existing-child (get @routing-table sender-key)
+                        child-node (cond
+                                     (and existing-child @(:running existing-child))
+                                     existing-child
+
+                                     (>= (count @routing-table) max-children)
+                                     (do
+                                       (when-let [dc-atom (:dropped-children listener-node)]
+                                         (swap! dc-atom inc))
+                                       nil)
+
+                                     :else
+                                     (let [new-node {:opts opts
+                                                     :cert-data cert-data
+                                                     :ice-creds ice-creds
+                                                     :local-sdp-params {:port port
+                                                                        :ice-ufrag (:ufrag ice-creds)
+                                                                        :ice-pwd (:pwd ice-creds)
+                                                                        :fingerprint (:fingerprint cert-data)
+                                                                        :setup "passive"}
+                                                     :running (atom true)
+                                                     :state-atom (atom (dc/create-connection
+                                                                        (merge opts
+                                                                               {:cert-data cert-data
+                                                                                :ice-ufrag (:ufrag ice-creds)
+                                                                                :ice-pwd (:pwd ice-creds)})
+                                                                        false))
+                                                     :channel (atom sock)
+                                                     :selector (atom nil)
+                                                     :loop-future (atom nil)
+                                                     :remote-addr (atom sender-addr)
+                                                     :parent-routing-table routing-table
+                                                     :routing-key sender-key
+                                                     :shared-channel? true
+                                                     :callbacks (atom {})}]
+                                       (swap! routing-table assoc sender-key new-node)
+                                       (when-let [cb (:on-connection listener-callbacks)]
+                                         (cb new-node))
+                                       new-node))]
+                    (when child-node
+                      (apply-action! child-node
+                                     (fn [st]
+                                       (dc/handle-receive st (js/Uint8Array. msg) now-ms sender-addr))
+                                     @(:callbacks child-node)))))))
          (.on sock "error"
               (fn [err]
                 (when @running
@@ -896,29 +948,39 @@
                   (let [u8 (js/Uint8Array. chunk)]
                     (if @tunnel-ready?
                       (feed-rfc4571-bytes! u8)
-                      (let [combined (b/bconcat [@proxy-buf-atom u8])
-                            parsed (tcp/parse-connect-response combined)]
-                        (reset! proxy-buf-atom combined)
-                        (case (:status parsed)
-                          :ok
-                          (do
-                            (reset! tunnel-ready? true)
-                            (reset! proxy-buf-atom b/empty-bytes)
-                            (when (pos? (b/blength (:remaining parsed)))
-                              (feed-rfc4571-bytes! (:remaining parsed)))
-                            (kickoff-client!))
-
-                          :error
+                      (let [combined (b/bconcat [@proxy-buf-atom u8])]
+                        (if (> (b/blength combined) 16384)
                           (let [cbs (or @(:callbacks tcp-node) callbacks)]
+                            (reset! proxy-buf-atom b/empty-bytes)
                             (reset! (:running tcp-node) false)
                             (when-let [cb (:on-error cbs)]
-                              (cb {:type :on-error :message (str "HTTP CONNECT failed: " (:http-status parsed) " " (:message parsed))}))
+                              (cb {:type :on-error :message "HTTP CONNECT response exceeded 16 KiB limit"}))
                             (when-let [cb (:on-close cbs)]
                               (cb {:type :on-close}))
                             (.destroy sock))
+                          (let [parsed (tcp/parse-connect-response combined)]
+                            (reset! proxy-buf-atom combined)
+                            (case (:status parsed)
+                              :ok
+                              (do
+                                (reset! tunnel-ready? true)
+                                (reset! proxy-buf-atom b/empty-bytes)
+                                (when (pos? (b/blength (:remaining parsed)))
+                                  (feed-rfc4571-bytes! (:remaining parsed)))
+                                (kickoff-client!))
 
-                          :incomplete
-                          nil)))))))
+                              :error
+                              (let [cbs (or @(:callbacks tcp-node) callbacks)]
+                                (reset! proxy-buf-atom b/empty-bytes)
+                                (reset! (:running tcp-node) false)
+                                (when-let [cb (:on-error cbs)]
+                                  (cb {:type :on-error :message (str "HTTP CONNECT failed: " (:http-status parsed) " " (:message parsed))}))
+                                (when-let [cb (:on-close cbs)]
+                                  (cb {:type :on-close}))
+                                (.destroy sock))
+
+                              :incomplete
+                              nil)))))))))
          (.on sock "close"
               (fn []
                 (when @(:running tcp-node)
@@ -1063,7 +1125,13 @@
                                 @(:callbacks child))))
              (catch Exception _ nil)
              (finally
-               (try (.close ^SocketChannel ch) (catch Exception _ nil)))))))))
+               (try (.close ^SocketChannel ch) (catch Exception _ nil))
+               (when-let [ch-atom (:channel child)]
+                 (reset! ch-atom nil))
+               (when-let [da (:deframer-atom child)]
+                 (reset! da nil))
+               (when-let [cb (:callbacks child)]
+                 (reset! cb {})))))))))
 
 #?(:clj
    (defn- tcp-listen-loop-body
@@ -1142,62 +1210,69 @@
                      node-net
                      (fn [client-sock]
                        (when @running
-                         (.setNoDelay client-sock true)
-                         (let [remote-addr {:ip (or (.-remoteAddress client-sock) "127.0.0.1")
-                                            :port (int (or (.-remotePort client-sock) 0))}
-                               deframer-atom (atom b/empty-bytes)
-                               child-node {:opts opts
-                                           :tcp? true
-                                           :cert-data cert-data
-                                           :ice-creds ice-creds
-                                           :local-sdp-params {:port port
-                                                              :ice-ufrag (:ufrag ice-creds)
-                                                              :ice-pwd (:pwd ice-creds)
-                                                              :fingerprint (:fingerprint cert-data)
-                                                              :setup "passive"}
-                                           :running (atom true)
-                                           :state-atom (atom (dc/create-connection
-                                                              (merge opts
-                                                                     {:cert-data cert-data
-                                                                      :ice-ufrag (:ufrag ice-creds)
-                                                                      :ice-pwd (:pwd ice-creds)})
-                                                              false))
-                                           :channel (atom client-sock)
-                                           :selector (atom nil)
-                                           :loop-future (atom nil)
-                                           :remote-addr (atom remote-addr)
-                                           :deframer-atom deframer-atom
-                                           :shared-channel? false
-                                           :callbacks (atom {})}]
-                           (swap! routing-table assoc client-sock child-node)
-                           (when-let [cb (:on-connection listener-callbacks)]
-                             (cb child-node))
-                           (.on client-sock "data"
-                                (fn [chunk]
-                                  (when @(:running child-node)
-                                    (let [now-ms (b/now-ms)
-                                          {:keys [frames remaining]} (tcp/decode-rfc4571-stream @deframer-atom (js/Uint8Array. chunk))]
-                                      (reset! deframer-atom remaining)
-                                      (doseq [frame frames]
-                                        (apply-action! child-node
-                                                       (fn [st]
-                                                         (dc/handle-receive st frame now-ms @(:remote-addr child-node)))
-                                                       @(:callbacks child-node)))))))
-                           (.on client-sock "close"
-                                (fn []
-                                  (swap! routing-table dissoc client-sock)
-                                  (when @(:running child-node)
-                                    (reset! (:running child-node) false)
-                                    (when-let [cb (:on-close @(:callbacks child-node))]
-                                      (cb {:type :on-close})))))
-                           (.on client-sock "error"
-                                (fn [_]
-                                  (swap! routing-table dissoc client-sock)
-                                  (reset! (:running child-node) false)
-                                  (reset! deframer-atom nil)
-                                  (reset! (:callbacks child-node) {})
-                                  (when (and (.-destroy client-sock) (not (.-destroyed client-sock)))
-                                    (try (.destroy client-sock) (catch :default _ nil)))))))))
+                         (let [max-children (long (get opts :max-children 256))]
+                           (if (>= (count @routing-table) max-children)
+                             (when (and (.-destroy client-sock) (not (.-destroyed client-sock)))
+                               (try (.destroy client-sock) (catch :default _ nil)))
+                             (do
+                               (.setNoDelay client-sock true)
+                               (let [remote-addr {:ip (or (.-remoteAddress client-sock) "127.0.0.1")
+                                                  :port (int (or (.-remotePort client-sock) 0))}
+                                     deframer-atom (atom b/empty-bytes)
+                                     child-node {:opts opts
+                                                 :tcp? true
+                                                 :cert-data cert-data
+                                                 :ice-creds ice-creds
+                                                 :local-sdp-params {:port port
+                                                                    :ice-ufrag (:ufrag ice-creds)
+                                                                    :ice-pwd (:pwd ice-creds)
+                                                                    :fingerprint (:fingerprint cert-data)
+                                                                    :setup "passive"}
+                                                 :running (atom true)
+                                                 :state-atom (atom (dc/create-connection
+                                                                    (merge opts
+                                                                           {:cert-data cert-data
+                                                                            :ice-ufrag (:ufrag ice-creds)
+                                                                            :ice-pwd (:pwd ice-creds)})
+                                                                    false))
+                                                 :channel (atom client-sock)
+                                                 :selector (atom nil)
+                                                 :loop-future (atom nil)
+                                                 :remote-addr (atom remote-addr)
+                                                 :parent-routing-table routing-table
+                                                 :routing-key client-sock
+                                                 :deframer-atom deframer-atom
+                                                 :shared-channel? false
+                                                 :callbacks (atom {})}]
+                                 (swap! routing-table assoc client-sock child-node)
+                                 (when-let [cb (:on-connection listener-callbacks)]
+                                   (cb child-node))
+                                 (.on client-sock "data"
+                                      (fn [chunk]
+                                        (when @(:running child-node)
+                                          (let [now-ms (b/now-ms)
+                                                {:keys [frames remaining]} (tcp/decode-rfc4571-stream @deframer-atom (js/Uint8Array. chunk))]
+                                            (reset! deframer-atom remaining)
+                                            (doseq [frame frames]
+                                              (apply-action! child-node
+                                                             (fn [st]
+                                                               (dc/handle-receive st frame now-ms @(:remote-addr child-node)))
+                                                             @(:callbacks child-node)))))))
+                                 (.on client-sock "close"
+                                      (fn []
+                                        (swap! routing-table dissoc client-sock)
+                                        (when @(:running child-node)
+                                          (reset! (:running child-node) false)
+                                          (when-let [cb (:on-close @(:callbacks child-node))]
+                                            (cb {:type :on-close})))))
+                                 (.on client-sock "error"
+                                      (fn [_]
+                                        (swap! routing-table dissoc client-sock)
+                                        (reset! (:running child-node) false)
+                                        (reset! deframer-atom nil)
+                                        (reset! (:callbacks child-node) {})
+                                        (when (and (.-destroy client-sock) (not (.-destroyed client-sock)))
+                                          (try (.destroy client-sock) (catch :default _ nil))))))))))))
              listener-node {:opts opts
                             :tcp? true
                             :running running
@@ -1230,3 +1305,46 @@
                 20)]
            (reset! (:loop-future listener-node) interval-id)
            listener-node)))))
+
+(defn- node-memory-attribution
+  [node]
+  (let [st (when-let [sa (:state-atom node)] @sa)
+        attr (if st (dc/state-memory-attribution st) {})
+        deframer-bytes (if-let [da (:deframer-atom node)]
+                         (if-let [buf @da] (b/blength buf) 0)
+                         0)]
+    {:send-queue-bytes (long (or (:send-queue-bytes attr) 0))
+     :recv-queue-bytes (long (or (:recv-queue-bytes attr) 0))
+     :retransmit-bytes (long (or (:retransmit-bytes attr) 0))
+     :dtls-pending-bytes (long (or (:dtls-pending-bytes attr) 0))
+     :dtls-frag-cache-bytes (long (or (:dtls-frag-cache-bytes attr) 0))
+     :proxy-buf-bytes deframer-bytes
+     :total-bytes (+ (long (or (:total-bytes attr) 0)) deframer-bytes)}))
+
+(defn memory-attribution
+  "Returns exact buffered byte attribution for a single DataChannel node or a
+   multiplexed UDP/TCP listener (`:routing-table`), for BIP-028 `/statusz`."
+  [node-or-listener]
+  (if-let [rt-atom (:routing-table node-or-listener)]
+    (let [children (vals @rt-atom)]
+      (reduce (fn [acc child]
+                (let [c (node-memory-attribution child)]
+                  {:children-count (inc (:children-count acc))
+                   :send-queue-bytes (+ (:send-queue-bytes acc) (:send-queue-bytes c))
+                   :recv-queue-bytes (+ (:recv-queue-bytes acc) (:recv-queue-bytes c))
+                   :retransmit-bytes (+ (:retransmit-bytes acc) (:retransmit-bytes c))
+                   :dtls-pending-bytes (+ (:dtls-pending-bytes acc) (:dtls-pending-bytes c))
+                   :dtls-frag-cache-bytes (+ (:dtls-frag-cache-bytes acc) (:dtls-frag-cache-bytes c))
+                   :proxy-buf-bytes (+ (:proxy-buf-bytes acc) (:proxy-buf-bytes c))
+                   :total-bytes (+ (:total-bytes acc) (:total-bytes c))}))
+              {:children-count 0
+               :send-queue-bytes 0
+               :recv-queue-bytes 0
+               :retransmit-bytes 0
+               :dtls-pending-bytes 0
+               :dtls-frag-cache-bytes 0
+               :proxy-buf-bytes 0
+               :total-bytes 0}
+              children))
+    (assoc (node-memory-attribution node-or-listener)
+           :children-count 0)))

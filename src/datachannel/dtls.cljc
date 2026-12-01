@@ -977,10 +977,10 @@
                                       40)]
                (swap! st-atom assoc
                       :master-secret ms
-                      :client-write-key (.subarray kb 0 16)
-                      :server-write-key (.subarray kb 16 32)
-                      :client-write-iv (.subarray kb 32 36)
-                      :server-write-iv (.subarray kb 36 40))))
+                      :client-write-key (js/Buffer.from (.subarray kb 0 16))
+                      :server-write-key (js/Buffer.from (.subarray kb 16 32))
+                      :client-write-iv (js/Buffer.from (.subarray kb 32 36))
+                      :server-write-iv (js/Buffer.from (.subarray kb 36 40)))))
            parse-peer-cert!
            (fn [^js body]
              (when (>= (.-length body) 6)
@@ -1001,7 +1001,9 @@
                    read-key (if (:client-mode? st) (:server-write-key st) (:client-write-key st))
                    read-iv (if (:client-mode? st) (:server-write-iv st) (:client-write-iv st))]
                (if (nil? read-key)
-                 (swap! st-atom update :pending-epoch1 conj [hdr frag])
+                 (if (>= (count (:pending-epoch1 st)) 32)
+                   (swap! st-atom update :pending-epoch1-dropped (fnil inc 0))
+                   (swap! st-atom update :pending-epoch1 conj [(js/Buffer.from hdr) (js/Buffer.from frag)]))
                  (let [plain (aead-decrypt-dtls-record read-key read-iv hdr frag)]
                    (cond
                      (= ct 22)
@@ -1032,7 +1034,13 @@
                                             (update :msg-seq-out inc)
                                             (assoc :last-flight [ccs-rec srv-fin-rec]))))
                                (swap! out-packets-atom into [ccs-rec srv-fin-rec])))
-                           (swap! st-atom assoc :finished? true))))
+                           (swap! st-atom assoc
+                                  :finished? true
+                                  :transcript []
+                                  :last-flight nil
+                                  :frag-cache {}
+                                  :pending-hs {}
+                                  :pending-epoch1 []))))
 
                      (= ct 23)
                      (swap! app-chunks-atom conj plain))))))
@@ -1296,11 +1304,14 @@
                        (swap! st-atom update :frag-cache-dropped (fnil inc 0))
                        (let [chunk (.from js/Buffer (.subarray frag (+ off 12) (+ off 12 frag-len)))]
                          (if (and (zero? frag-off) (= frag-len total-len))
-                           (swap! st-atom assoc-in [:pending-hs msg-seq]
-                                  {:msg-type msg-type
-                                   :msg-seq msg-seq
-                                   :body chunk
-                                   :full-hs (wrap-dtls-handshake msg-type msg-seq chunk)})
+                           (if (and (nil? (get-in @st-atom [:pending-hs msg-seq]))
+                                    (>= (count (:pending-hs @st-atom)) max-frag-cache-entries))
+                             (swap! st-atom update :pending-hs-dropped (fnil inc 0))
+                             (swap! st-atom assoc-in [:pending-hs msg-seq]
+                                    {:msg-type msg-type
+                                     :msg-seq msg-seq
+                                     :body chunk
+                                     :full-hs (wrap-dtls-handshake msg-type msg-seq chunk)}))
                            (let [existing (get-in @st-atom [:frag-cache msg-seq])
                                  cache-full? (and (nil? existing)
                                                   (>= (count (:frag-cache @st-atom)) max-frag-cache-entries))]
@@ -1317,13 +1328,15 @@
                                    (let [body (:buf cur-entry)]
                                      (swap! st-atom
                                             (fn [s]
-                                              (-> s
-                                                  (update :frag-cache dissoc msg-seq)
-                                                  (assoc-in [:pending-hs msg-seq]
+                                              (let [s' (update s :frag-cache dissoc msg-seq)]
+                                                (if (and (nil? (get-in s' [:pending-hs msg-seq]))
+                                                         (>= (count (:pending-hs s')) max-frag-cache-entries))
+                                                  (update s' :pending-hs-dropped (fnil inc 0))
+                                                  (assoc-in s' [:pending-hs msg-seq]
                                                             {:msg-type msg-type
                                                              :msg-seq msg-seq
                                                              :body body
-                                                             :full-hs (wrap-dtls-handshake msg-type msg-seq body)})))))
+                                                             :full-hs (wrap-dtls-handshake msg-type msg-seq body)}))))))
                                    (swap! st-atom assoc-in [:frag-cache msg-seq]
                                           (assoc cur-entry :received new-rec)))))))))
                      (when valid-bounds?
@@ -1334,6 +1347,37 @@
 ;; =============================================================================
 ;; 3. Public Certificate, Context, and Engine Constructors
 ;; =============================================================================
+
+(defn engine-memory-attribution
+  "Returns buffered byte counts held inside a DTLS engine (`:dtls-pending-bytes`,
+   `:dtls-frag-cache-bytes`, `:dtls-transcript-bytes`) for BIP-028 memory attribution."
+  [#?(:clj _engine :cljs engine)]
+  #?(:clj
+     {:dtls-pending-bytes 0
+      :dtls-frag-cache-bytes 0
+      :dtls-transcript-bytes 0}
+     :cljs
+     (if-let [st (when (and engine (.-st-atom engine)) @(.-st-atom engine))]
+       (let [blen (fn [x] (if x (long (or (.-byteLength x) (.-length x) 0)) 0))
+             pending-hs-bytes (reduce (fn [acc {:keys [body full-hs]}]
+                                        (+ acc (blen body) (blen full-hs)))
+                                      0
+                                      (vals (:pending-hs st)))
+             pending-ep1-bytes (reduce (fn [acc [hdr frag]]
+                                         (+ acc (blen hdr) (blen frag)))
+                                       0
+                                       (:pending-epoch1 st))
+             frag-bytes (reduce (fn [acc {:keys [buf]}]
+                                  (+ acc (blen buf)))
+                                0
+                                (vals (:frag-cache st)))
+             transcript-bytes (reduce (fn [acc b] (+ acc (blen b))) 0 (:transcript st))]
+         {:dtls-pending-bytes (+ pending-hs-bytes pending-ep1-bytes)
+          :dtls-frag-cache-bytes frag-bytes
+          :dtls-transcript-bytes transcript-bytes})
+       {:dtls-pending-bytes 0
+        :dtls-frag-cache-bytes 0
+        :dtls-transcript-bytes 0})))
 
 (defn fingerprint
   "Calculates the SHA-256 fingerprint hash of a given certificate (`X509Certificate` on JVM,

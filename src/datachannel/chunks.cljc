@@ -109,10 +109,12 @@
             max-recv-q (get state :max-receive-queue-size)
             new-chunk-len (b/blength (:payload chunk))
             recv-q-size (reduce + (map #(b/blength (:payload %)) recv-q))
-            new-recv-q (if (and max-recv-q (> (+ recv-q-size new-chunk-len) max-recv-q))
+            recv-overflow? (boolean (and max-recv-q (> (+ recv-q-size new-chunk-len) max-recv-q)))
+            new-recv-q (if recv-overflow?
                          recv-q
                          (if (some #(= (:tsn %) tsn) recv-q) recv-q (conj recv-q chunk)))
-            s3 (assoc-in s2 [:streams stream-id :recv-queue] new-recv-q)]
+            s3 (cond-> (assoc-in s2 [:streams stream-id :recv-queue] new-recv-q)
+                 recv-overflow? (update-in [:metrics :recv-queue-dropped] (fnil inc 0)))]
         {:next-state s3 :next-events []}))))
 
 (defmethod process-chunk :init [state chunk _packet _now-ms]

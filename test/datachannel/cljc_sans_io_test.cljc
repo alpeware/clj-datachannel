@@ -819,3 +819,119 @@
              ":frag-cache MUST be capped at <= 32 concurrent entries")
          (is (>= (long (or (:frag-cache-dropped @st-atom) 0)) 19)
              "Overflowing :frag-cache entries MUST be counted in :frag-cache-dropped")))))
+
+(deftest test-bip028-phase1-bounded-queues-and-attribution
+  (testing "BIP-028 Phase 1: create-connection sets bounded default :max-queue-size and :max-receive-queue-size"
+    (let [st (dc/create-connection {} true)]
+      (is (pos? (long (or (:max-queue-size st) 0)))
+          ":max-queue-size MUST default to a finite positive byte bound")
+      (is (pos? (long (or (:max-receive-queue-size st) 0)))
+          ":max-receive-queue-size MUST default to a finite positive byte bound")))
+
+  (testing "BIP-028 Phase 1: send-data rejects closed sends and caps pre-established queue with counted diagnostic"
+    (let [st-closed (assoc (dc/create-connection {} true) :state :closed)
+          res-closed (dc/send-data st-closed (b/utf8->bytes "gossip-payload") 0 :webrtc/binary 1000)
+          st-closed-1 (:new-state res-closed)
+          st-strict (assoc (dc/create-connection {:reject-send-before-established? true} true) :state :cookie-wait)
+          res-strict (dc/send-data st-strict (b/utf8->bytes "gossip-payload") 0 :webrtc/binary 1000)
+          st-strict-1 (:new-state res-strict)
+          st-cap (assoc (dc/create-connection {:max-pre-established-queue-size 32} true) :state :cookie-wait)
+          res-ok (dc/send-data st-cap (b/alloc-bytes 24) 0 :webrtc/binary 1000)
+          res-over (dc/send-data (:new-state res-ok) (b/alloc-bytes 24) 0 :webrtc/binary 1001)]
+      (is (empty? (get-in st-closed-1 [:streams 0 :send-queue]))
+          "Closed send-data MUST NOT enqueue application bytes")
+      (is (= 1 (get-in st-closed-1 [:metrics :send-rejected-closed])))
+      (is (= :send-rejected-closed (:reason (first (:app-events res-closed)))))
+      (is (empty? (get-in st-strict-1 [:streams 0 :send-queue]))
+          "Strict non-established send-data MUST NOT enqueue application bytes")
+      (is (= 1 (get-in st-strict-1 [:metrics :send-rejected-not-established])))
+      (is (= :send-rejected-not-established (:reason (first (:app-events res-strict)))))
+      (is (= 1 (count (get-in (:new-state res-ok) [:streams 0 :send-queue])))
+          "RFC 4960 pre-established send within cap succeeds")
+      (is (= 1 (get-in (:new-state res-over) [:metrics :send-rejected-not-established]))
+          "Pre-established send exceeding cap MUST reject with counted diagnostic")))
+
+  (testing "BIP-028 Phase 1: state-memory-attribution accurately accounts for send-queue & recv-queue bytes"
+    (let [st0 (assoc (dc/create-connection {} true)
+                     :state :established
+                     :remote-ver-tag 12345
+                     :local-ver-tag 54321
+                     :next-tsn 100
+                     :remote-tsn 0)
+          res (dc/send-data st0 (b/alloc-bytes 120) 0 :webrtc/binary 1000)
+          st1 (assoc-in (:new-state res) [:streams 0 :recv-queue]
+                        [{:tsn 5 :payload (b/alloc-bytes 80)}])
+          attr (dc/state-memory-attribution st1)]
+      (is (= 120 (:send-queue-bytes attr)))
+      (is (= 1 (:send-queue-count attr)))
+      (is (= 80 (:recv-queue-bytes attr)))
+      (is (= 1 (:recv-queue-count attr)))
+      (is (>= (:total-bytes attr) 200))))
+
+  (testing "BIP-028 Phase 1: api/close! removes UDP child from parent routing-table and memory-attribution aggregates listener"
+    (let [rt (atom {})
+          st-atom (atom (assoc (dc/create-connection {} false)
+                               :state :established
+                               :streams {0 {:send-queue [{:chunk {:payload (b/alloc-bytes 64)}}]
+                                            :recv-queue [{:payload (b/alloc-bytes 36)}]}}))
+          child {:running (atom true)
+                 :shared-channel? true
+                 :parent-routing-table rt
+                 :routing-key "127.0.0.1:9999"
+                 :channel (atom nil)
+                 :selector (atom nil)
+                 :loop-future (atom nil)
+                 :callbacks (atom {:on-close (fn [_] nil)})
+                 :state-atom st-atom}
+          listener {:routing-table rt}]
+      (swap! rt assoc "127.0.0.1:9999" child)
+      (let [before (api/memory-attribution listener)]
+        (is (= 1 (:children-count before)))
+        (is (= 64 (:send-queue-bytes before)))
+        (is (= 36 (:recv-queue-bytes before)))
+        (is (>= (:total-bytes before) 100)))
+      (api/close! child)
+      (is (not (contains? @rt "127.0.0.1:9999"))
+          "close! on a UDP child MUST remove it from listener routing-table")
+      (is (= {} @(:callbacks child))
+          "close! on a child MUST clear callbacks")
+      (is (= 0 (:children-count (api/memory-attribution listener)))))))
+
+#?(:cljs
+   (deftest test-bip028-phase1-dtls-caps-and-key-copy
+     (testing "BIP-028 Phase 1: DTLS :pending-hs and :pending-epoch1 are capped at <= 32 entries with counted drops"
+       (let [cert (dtls/generate-cert)
+             ctx (dtls/create-ssl-context (:cert cert) (:key cert))
+             eng (dtls/create-engine ctx false)
+             st-atom (.-st-atom eng)
+             reassemble! (.-reassemble-and-enqueue-hs! eng)
+             proc-ep1! (.-process-epoch1-record! eng)
+             out-packets (atom [])
+             app-chunks (atom [])
+             make-complete-hs (fn [msg-seq payload-len]
+                                (let [buf (.alloc js/Buffer (+ 12 payload-len) 1)]
+                                  (.writeUInt8 buf 1 0)
+                                  (.writeUIntBE buf payload-len 1 3)
+                                  (.writeUInt16BE buf msg-seq 4)
+                                  (.writeUIntBE buf 0 6 3)
+                                  (.writeUIntBE buf payload-len 9 3)
+                                  buf))]
+         ;; Flood 50 out-of-order complete handshake messages (seq 10..59, expected is 0)
+         (doseq [s (range 10 60)]
+           (reassemble! (make-complete-hs s 16) out-packets app-chunks))
+         (is (<= (count (:pending-hs @st-atom)) 32)
+             ":pending-hs MUST be capped at <= 32 entries")
+         (is (>= (long (or (:pending-hs-dropped @st-atom) 0)) 18)
+             "Overflowing :pending-hs entries MUST be counted in :pending-hs-dropped")
+         ;; Flood 50 early epoch-1 records before read-key is derived
+         (let [hdr (.alloc js/Buffer 13 0)
+               frag (.alloc js/Buffer 32 7)]
+           (.writeUInt8 hdr 23 0)
+           (dotimes [_ 50]
+             (proc-ep1! hdr frag out-packets app-chunks)))
+         (is (<= (count (:pending-epoch1 @st-atom)) 32)
+             ":pending-epoch1 MUST be capped at <= 32 entries")
+         (is (>= (long (or (:pending-epoch1-dropped @st-atom) 0)) 18)
+             "Overflowing :pending-epoch1 entries MUST be counted in :pending-epoch1-dropped")
+         (let [attr (dtls/engine-memory-attribution eng)]
+           (is (pos? (:dtls-pending-bytes attr))))))))
