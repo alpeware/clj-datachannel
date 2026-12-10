@@ -1,7 +1,8 @@
 (ns datachannel.cljs-test-runner
   "Node.js ClojureScript test runner for clj-datachannel portable Sans-IO namespaces."
   (:require [cljs.test :as test :refer-macros [run-tests]]
-            [datachannel.cljc-sans-io-test]))
+            [datachannel.cljc-sans-io-test]
+            [datachannel.dtls13-test]))
 
 (def ^{:doc "Atom holding aggregate test run summary."} summary-atom
   (atom {:fail 0 :error 0 :pass 0 :test 0}))
@@ -22,6 +23,7 @@
   "Main entry point for Node.js ClojureScript test runner."
   [& _args]
   (println "Running clj-datachannel ClojureScript tests on Node.js...")
-  (run-tests 'datachannel.cljc-sans-io-test))
+  (run-tests 'datachannel.cljc-sans-io-test
+             'datachannel.dtls13-test))
 
 (set! *main-cli-fn* -main)
