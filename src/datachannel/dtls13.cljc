@@ -9,7 +9,8 @@
    - X25519MLKEM768 (0x11EC) wire shares (1,216 B client / 1,120 B server), 64 B IKM combiner,
      and pluggable `IDtlsKemProvider` (JDK 25+ native -> BC 1.87 reflection probe -> vendored Noble JS)."
   (:require [datachannel.buffer :as b]
-            #?(:cljs ["datachannel.noble-mlkem768"]))
+            #?(:cljs ["datachannel.noble-mlkem768"])
+            #?(:cljs [goog.object :as gobj]))
   #?(:clj
      (:import [javax.crypto Cipher]
               [javax.crypto.spec GCMParameterSpec SecretKeySpec])))
@@ -234,9 +235,10 @@
        (.init cipher Cipher/ENCRYPT_MODE ks)
        (.doFinal cipher ^bytes block16))
      :cljs
-     (let [cipher (.createCipheriv node-crypto "aes-128-ecb" (js/Buffer.from key16) nil)]
-       (.setAutoPadding cipher false)
-       (let [out (js/Buffer.concat #js [(.update cipher (js/Buffer.from block16)) (.final cipher)])]
+     (let [cipher (js-invoke node-crypto "createCipheriv" "aes-128-ecb" (js/Buffer.from key16) nil)]
+       (js-invoke cipher "setAutoPadding" false)
+       (let [out (js/Buffer.concat #js [(js-invoke cipher "update" (js/Buffer.from block16))
+                                        (js-invoke cipher "final")])]
          (js/Uint8Array. out)))))
 
 (defn- aes-128-gcm-encrypt
@@ -251,11 +253,12 @@
          (.updateAAD cipher ^bytes aad))
        (.doFinal cipher ^bytes plaintext))
      :cljs
-     (let [cipher (.createCipheriv node-crypto "aes-128-gcm" (js/Buffer.from key16) (js/Buffer.from nonce12))]
+     (let [cipher (js-invoke node-crypto "createCipheriv" "aes-128-gcm" (js/Buffer.from key16) (js/Buffer.from nonce12))]
        (when (and aad (pos? (b/blength aad)))
-         (.setAAD cipher (js/Buffer.from aad)))
-       (let [ct (js/Buffer.concat #js [(.update cipher (js/Buffer.from plaintext)) (.final cipher)])
-             tag (.getAuthTag cipher)]
+         (js-invoke cipher "setAAD" (js/Buffer.from aad)))
+       (let [ct (js/Buffer.concat #js [(js-invoke cipher "update" (js/Buffer.from plaintext))
+                                       (js-invoke cipher "final")])
+             tag (js-invoke cipher "getAuthTag")]
          (js/Uint8Array. (js/Buffer.concat #js [ct tag]))))))
 
 (defn- aes-128-gcm-decrypt
@@ -276,11 +279,12 @@
            (let [ct-len (- total 16)
                  ct (js/Buffer.from (b/bslice ct-and-tag 0 ct-len))
                  tag (js/Buffer.from (b/bslice ct-and-tag ct-len total))
-                 decipher (.createDecipheriv node-crypto "aes-128-gcm" (js/Buffer.from key16) (js/Buffer.from nonce12))]
+                 decipher (js-invoke node-crypto "createDecipheriv" "aes-128-gcm" (js/Buffer.from key16) (js/Buffer.from nonce12))]
              (when (and aad (pos? (b/blength aad)))
-               (.setAAD decipher (js/Buffer.from aad)))
-             (.setAuthTag decipher tag)
-             (js/Uint8Array. (js/Buffer.concat #js [(.update decipher ct) (.final decipher)]))))
+               (js-invoke decipher "setAAD" (js/Buffer.from aad)))
+             (js-invoke decipher "setAuthTag" tag)
+             (js/Uint8Array. (js/Buffer.concat #js [(js-invoke decipher "update" ct)
+                                                    (js-invoke decipher "final")]))))
         (catch #?(:clj Throwable :cljs :default) _ nil)))))
 
 (defn build-record-nonce
@@ -664,19 +668,19 @@
    (defn make-noble-kem-provider
      "Returns an `IDtlsKemProvider` backed by the vendored zero-npm `@noble/post-quantum@0.8.0` `ml_kem768`."
      []
-     (when-let [noble (aget js/globalThis "__BITECHO_NOBLE_MLKEM768__")]
+     (when-let [noble (gobj/get js/globalThis "__BITECHO_NOBLE_MLKEM768__")]
        (reify IDtlsKemProvider
          (kem-name [_] :noble-mlkem768)
          (mlkem768-keypair [_]
-           (let [kp (.keygen noble)]
-             {:ek (js/Uint8Array. (.-publicKey kp))
-              :dk (js/Uint8Array. (.-secretKey kp))}))
+           (let [kp (js-invoke noble "keygen")]
+             {:ek (js/Uint8Array. (gobj/get kp "publicKey"))
+              :dk (js/Uint8Array. (gobj/get kp "secretKey"))}))
          (mlkem768-encapsulate [_ ek-bytes]
-           (let [res (.encapsulate noble (js/Uint8Array. ek-bytes))]
-             {:ct (js/Uint8Array. (.-cipherText res))
-              :ss (js/Uint8Array. (.-sharedSecret res))}))
+           (let [res (js-invoke noble "encapsulate" (js/Uint8Array. ek-bytes))]
+             {:ct (js/Uint8Array. (gobj/get res "cipherText"))
+              :ss (js/Uint8Array. (gobj/get res "sharedSecret"))}))
          (mlkem768-decapsulate [_ dk-bytes ct-bytes]
-           {:ss (js/Uint8Array. (.decapsulate noble (js/Uint8Array. ct-bytes) (js/Uint8Array. dk-bytes)))})))))
+           {:ss (js/Uint8Array. (js-invoke noble "decapsulate" (js/Uint8Array. ct-bytes) (js/Uint8Array. dk-bytes)))})))))
 
 #?(:clj
    (def ^:private mlkem768-spki-header
@@ -799,10 +803,11 @@
            raw-pub (b/bslice spki (- (b/blength spki) 32) (b/blength spki))]
        {:pub raw-pub :priv (.getPrivate kp)})
      :cljs
-     (let [kp (.generateKeyPairSync node-crypto "x25519")
-           spki (.export (.-publicKey kp) #js {:type "spki" :format "der"})
+     (let [kp (js-invoke node-crypto "generateKeyPairSync" "x25519")
+           pub-key (gobj/get kp "publicKey")
+           spki (js-invoke pub-key "export" #js {"type" "spki" "format" "der"})
            raw-pub (js/Uint8Array. (.subarray spki (- (.-length spki) 32)))]
-       {:pub raw-pub :priv (.-privateKey kp)})))
+       {:pub raw-pub :priv (gobj/get kp "privateKey")})))
 
 (defn x25519-dh
   "Computes the 32-byte X25519 shared secret from local `:priv` and remote `peer-pub32`."
@@ -819,8 +824,8 @@
        :cljs
        (let [spki (js/Buffer.concat #js [(js/Buffer.from #js [0x30 0x2A 0x30 0x05 0x06 0x03 0x2B 0x65 0x6E 0x03 0x21 0x00])
                                          (js/Buffer.from peer-pub32)])
-             peer-key (.createPublicKey node-crypto #js {:key spki :format "der" :type "spki"})
-             ss (.diffieHellman node-crypto #js {:privateKey priv :publicKey peer-key})]
+             peer-key (js-invoke node-crypto "createPublicKey" #js {"key" spki "format" "der" "type" "spki"})
+             ss (js-invoke node-crypto "diffieHellman" #js {"privateKey" priv "publicKey" peer-key})]
          (js/Uint8Array. ss)))))
 
 (defn- cert-verify-input
@@ -864,19 +869,19 @@
 
            :else nil))
        :cljs
-       (let [ktype (.-asymmetricKeyType priv-key)]
+       (let [ktype (gobj/get priv-key "asymmetricKeyType")]
          (cond
            (= ktype "ec")
-           (let [sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg) priv-key)]
+           (let [sig-buf (js-invoke node-crypto "sign" "sha256" (js/Buffer.from msg) priv-key)]
              {:scheme SIG-ECDSA-SECP256R1-SHA256
               :sig (js/Uint8Array. sig-buf)})
 
            (= ktype "rsa")
-           (let [consts (.-constants node-crypto)
-                 sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg)
-                                #js {:key priv-key
-                                     :padding (.-RSA_PKCS1_PSS_PADDING consts)
-                                     :saltLength (.-RSA_PSS_SALTLEN_DIGEST consts)})]
+           (let [consts (gobj/get node-crypto "constants")
+                 sig-buf (js-invoke node-crypto "sign" "sha256" (js/Buffer.from msg)
+                                    #js {"key" priv-key
+                                         "padding" (gobj/get consts "RSA_PKCS1_PSS_PADDING")
+                                         "saltLength" (gobj/get consts "RSA_PSS_SALTLEN_DIGEST")})]
              {:scheme SIG-RSA-PSS-RSAE-SHA256
               :sig (js/Uint8Array. sig-buf)})
 
@@ -911,19 +916,20 @@
 
              :else false))
          :cljs
-         (let [x509 (new (.-X509Certificate node-crypto) (js/Buffer.from peer-cert-der))
-               pub (.-publicKey x509)
-               consts (.-constants node-crypto)]
+         (let [X509Ctor (gobj/get node-crypto "X509Certificate")
+               x509 (new X509Ctor (js/Buffer.from peer-cert-der))
+               pub (gobj/get x509 "publicKey")
+               consts (gobj/get node-crypto "constants")]
            (cond
              (= scheme SIG-ECDSA-SECP256R1-SHA256)
-             (boolean (.verify node-crypto "sha256" (js/Buffer.from msg) pub (js/Buffer.from sig-bytes)))
+             (boolean (js-invoke node-crypto "verify" "sha256" (js/Buffer.from msg) pub (js/Buffer.from sig-bytes)))
 
              (= scheme SIG-RSA-PSS-RSAE-SHA256)
-             (boolean (.verify node-crypto "sha256" (js/Buffer.from msg)
-                               #js {:key pub
-                                    :padding (.-RSA_PKCS1_PSS_PADDING consts)
-                                    :saltLength (.-RSA_PSS_SALTLEN_DIGEST consts)}
-                               (js/Buffer.from sig-bytes)))
+             (boolean (js-invoke node-crypto "verify" "sha256" (js/Buffer.from msg)
+                                 #js {"key" pub
+                                      "padding" (gobj/get consts "RSA_PKCS1_PSS_PADDING")
+                                      "saltLength" (gobj/get consts "RSA_PSS_SALTLEN_DIGEST")}
+                                 (js/Buffer.from sig-bytes)))
 
              :else false)))
       (catch #?(:clj Throwable :cljs :default) _ false))))
@@ -1219,7 +1225,7 @@
        (.nextBytes (java.security.SecureRandom.) out)
        out)
      :cljs
-     (js/Uint8Array. (.randomBytes node-crypto n))))
+     (js/Uint8Array. (js-invoke node-crypto "randomBytes" n))))
 
 (defn- emit-plaintext-hs-packets
   [state msg-type body]
