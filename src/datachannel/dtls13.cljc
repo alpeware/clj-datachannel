@@ -832,47 +832,89 @@
                                  "TLS 1.3, client CertificateVerify"))]
     (b/bconcat [pad64 ctx-str (b/bytes-from-seq [0]) transcript-hash])))
 
+(def ^:const SIG-ECDSA-SECP256R1-SHA256 "RFC 8446 §4.2.3 ecdsa_secp256r1_sha256 (0x0403)." 0x0403)
+(def ^:const SIG-RSA-PSS-RSAE-SHA256 "RFC 8446 §4.2.3 rsa_pss_rsae_sha256 (0x0804)." 0x0804)
+
 (defn sign-certificate-verify
-  "Signs RFC 8446 §4.4.3 CertificateVerify transcript using the local DTLS private key."
+  "Signs RFC 8446 §4.4.3 CertificateVerify transcript using the local DTLS private key.
+   Uses `ecdsa_secp256r1_sha256` (0x0403) for EC keys and RFC 8446 §4.2.3 `rsa_pss_rsae_sha256`
+   (0x0804, RSASSA-PSS SHA-256 / MGF1-SHA256 / saltLen=32) for RSA keys."
   [priv-key server? transcript-hash]
   (let [msg (cert-verify-input server? transcript-hash)]
     #?(:clj
-       (let [alg (case (.getAlgorithm ^java.security.PrivateKey priv-key)
-                   "EC" "SHA256withECDSA"
-                   "Ed25519" "Ed25519"
-                   "SHA256withRSA")
-             sig (java.security.Signature/getInstance alg)]
-         (.initSign sig ^java.security.PrivateKey priv-key)
-         (.update sig ^bytes msg)
-         {:scheme (if (= alg "SHA256withECDSA") 0x0403 0x0401)
-          :sig (.sign sig)})
+       (let [key-alg (.getAlgorithm ^java.security.PrivateKey priv-key)]
+         (if (= key-alg "EC")
+           (let [sig (java.security.Signature/getInstance "SHA256withECDSA")]
+             (.initSign sig ^java.security.PrivateKey priv-key)
+             (.update sig ^bytes msg)
+             {:scheme SIG-ECDSA-SECP256R1-SHA256
+              :sig (.sign sig)})
+           (let [sig (java.security.Signature/getInstance "RSASSA-PSS")
+                 pss (java.security.spec.PSSParameterSpec.
+                      "SHA-256" "MGF1" java.security.spec.MGF1ParameterSpec/SHA256 32 1)]
+             (.setParameter sig pss)
+             (.initSign sig ^java.security.PrivateKey priv-key)
+             (.update sig ^bytes msg)
+             {:scheme SIG-RSA-PSS-RSAE-SHA256
+              :sig (.sign sig)})))
        :cljs
-       (let [ktype (.-asymmetricKeyType priv-key)
-             sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg) priv-key)]
-         {:scheme (if (= ktype "ec") 0x0403 0x0401)
-          :sig (js/Uint8Array. sig-buf)}))))
+       (let [ktype (.-asymmetricKeyType priv-key)]
+         (if (= ktype "ec")
+           (let [sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg) priv-key)]
+             {:scheme SIG-ECDSA-SECP256R1-SHA256
+              :sig (js/Uint8Array. sig-buf)})
+           (let [consts (.-constants node-crypto)
+                 sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg)
+                                #js {:key priv-key
+                                     :padding (.-RSA_PKCS1_PSS_PADDING consts)
+                                     :saltLength (.-RSA_PSS_SALTLEN_DIGEST consts)})]
+             {:scheme SIG-RSA-PSS-RSAE-SHA256
+              :sig (js/Uint8Array. sig-buf)}))))))
 
 (defn verify-certificate-verify
-  "Verifies RFC 8446 §4.4.3 CertificateVerify signature against peer's DER X.509 certificate."
+  "Verifies RFC 8446 §4.4.3 CertificateVerify signature against peer's DER X.509 certificate.
+   Accepts only RFC 8446 §4.2.3 schemes `0x0403` (ECDSA-P256-SHA256) and `0x0804` (RSA-PSS-RSAE-SHA256);
+   explicitly rejects legacy PKCS#1 v1.5 `0x0401`."
   [peer-cert-der server? transcript-hash scheme sig-bytes]
   (let [msg (cert-verify-input server? transcript-hash)]
     (try
       #?(:clj
          (let [cf (java.security.cert.CertificateFactory/getInstance "X.509")
                cert (.generateCertificate cf (java.io.ByteArrayInputStream. ^bytes peer-cert-der))
-               pub (.getPublicKey cert)
-               alg (cond
-                     (= scheme 0x0403) "SHA256withECDSA"
-                     (= (.getAlgorithm pub) "EC") "SHA256withECDSA"
-                     :else "SHA256withRSA")
-               verifier (java.security.Signature/getInstance alg)]
-           (.initVerify verifier pub)
-           (.update verifier ^bytes msg)
-           (boolean (.verify verifier ^bytes sig-bytes)))
+               pub (.getPublicKey cert)]
+           (cond
+             (= scheme SIG-ECDSA-SECP256R1-SHA256)
+             (let [verifier (java.security.Signature/getInstance "SHA256withECDSA")]
+               (.initVerify verifier pub)
+               (.update verifier ^bytes msg)
+               (boolean (.verify verifier ^bytes sig-bytes)))
+
+             (= scheme SIG-RSA-PSS-RSAE-SHA256)
+             (let [verifier (java.security.Signature/getInstance "RSASSA-PSS")
+                   pss (java.security.spec.PSSParameterSpec.
+                        "SHA-256" "MGF1" java.security.spec.MGF1ParameterSpec/SHA256 32 1)]
+               (.setParameter verifier pss)
+               (.initVerify verifier pub)
+               (.update verifier ^bytes msg)
+               (boolean (.verify verifier ^bytes sig-bytes)))
+
+             :else false))
          :cljs
-         (let [x509 (new (.-X509Certificate node-crypto) (js/Buffer.from peer-cert-der))]
-           (and (some? scheme)
-                (boolean (.verify node-crypto "sha256" (js/Buffer.from msg) (.-publicKey x509) (js/Buffer.from sig-bytes))))))
+         (let [x509 (new (.-X509Certificate node-crypto) (js/Buffer.from peer-cert-der))
+               pub (.-publicKey x509)
+               consts (.-constants node-crypto)]
+           (cond
+             (= scheme SIG-ECDSA-SECP256R1-SHA256)
+             (boolean (.verify node-crypto "sha256" (js/Buffer.from msg) pub (js/Buffer.from sig-bytes)))
+
+             (= scheme SIG-RSA-PSS-RSAE-SHA256)
+             (boolean (.verify node-crypto "sha256" (js/Buffer.from msg)
+                               #js {:key pub
+                                    :padding (.-RSA_PKCS1_PSS_PADDING consts)
+                                    :saltLength (.-RSA_PSS_SALTLEN_DIGEST consts)}
+                               (js/Buffer.from sig-bytes)))
+
+             :else false)))
       (catch #?(:clj Throwable :cljs :default) _ false))))
 
 ;; =============================================================================
@@ -881,12 +923,14 @@
 
 (def ^:const HS-CLIENT-HELLO "DTLS 1.3 ClientHello handshake type (1)." 1)
 (def ^:const HS-SERVER-HELLO "DTLS 1.3 ServerHello handshake type (2)." 2)
+(def ^:const HS-HELLO-VERIFY-REQUEST "DTLS 1.2 HelloVerifyRequest handshake type (3)." 3)
 (def ^:const HS-ENCRYPTED-EXTENSIONS "DTLS 1.3 EncryptedExtensions handshake type (8)." 8)
 (def ^:const HS-CERTIFICATE "DTLS 1.3 Certificate handshake type (11)." 11)
 (def ^:const HS-CERTIFICATE-VERIFY "DTLS 1.3 CertificateVerify handshake type (15)." 15)
 (def ^:const HS-FINISHED "DTLS 1.3 Finished handshake type (20)." 20)
 
 (def ^:const EXT-SUPPORTED-GROUPS "TLS supported_groups extension type (0x000A)." 0x000A)
+(def ^:const EXT-SIGNATURE-ALGORITHMS "TLS signature_algorithms extension type (0x000D)." 0x000D)
 (def ^:const EXT-SUPPORTED-VERSIONS "TLS supported_versions extension type (0x002B)." 0x002B)
 (def ^:const EXT-KEY-SHARE "TLS key_share extension type (0x0033)." 0x0033)
 
@@ -986,8 +1030,12 @@
                         (write-u16! hdr 2 (b/blength key-exchange))
                         (b/bconcat [hdr key-exchange]))))
         ks-bytes (encode-vec16 ks-entries)
+        sa-bytes (b/bytes-from-seq [0x00 0x04
+                                    0x04 0x03 ;; ecdsa_secp256r1_sha256
+                                    0x08 0x04]) ;; rsa_pss_rsae_sha256
         exts (encode-vec16 (b/bconcat [(encode-ext EXT-SUPPORTED-VERSIONS sv-bytes)
                                        (encode-ext EXT-SUPPORTED-GROUPS sg-bytes)
+                                       (encode-ext EXT-SIGNATURE-ALGORITHMS sa-bytes)
                                        (encode-ext EXT-KEY-SHARE ks-bytes)]))
         fixed (b/bytes-from-seq [0xFE 0xFD]) ;; legacy_version = DTLS 1.2
         tail (b/bytes-from-seq [0x00 ;; session_id len = 0
@@ -1032,6 +1080,11 @@
                                  (let [glen (read-u16 sg-raw 0)]
                                    (mapv #(read-u16 sg-raw (+ 2 (* 2 %))) (range (quot glen 2))))
                                  [])
+                        sa-raw (get exts EXT-SIGNATURE-ALGORITHMS)
+                        sig-algs (if (and sa-raw (>= (b/blength sa-raw) 4))
+                                   (let [salen (read-u16 sa-raw 0)]
+                                     (mapv #(read-u16 sa-raw (+ 2 (* 2 %))) (range (quot salen 2))))
+                                   [])
                         ks-raw (get exts EXT-KEY-SHARE)
                         key-shares (if (and ks-raw (>= (b/blength ks-raw) 2))
                                      (let [klen (read-u16 ks-raw 0)
@@ -1052,6 +1105,7 @@
                      :random random
                      :versions versions
                      :groups groups
+                     :signature-algorithms sig-algs
                      :key-shares key-shares}))))))))))
 
 (defn client-hello-offers-dtls13?
@@ -1207,6 +1261,8 @@
      :negotiated-version nil
      :negotiated-group nil
      :peer-cert-der nil
+     :cert-verified? false
+     :rx-acks []
      :transcript []
      :tx-hs-seq 0
      :tx-ep0-seq 0
@@ -1379,7 +1435,7 @@
       (= msg-type HS-CERTIFICATE)
       (if-let [peer-der (parse-certificate-body body)]
         [(-> state
-             (assoc :peer-cert-der peer-der)
+             (assoc :peer-cert-der peer-der :cert-verified? false)
              (append-transcript HS-CERTIFICATE body))
          []]
         [(assoc (update state :diagnostics conj {:effect :diagnose :reason :malformed-certificate}) :phase :failed) []])
@@ -1389,43 +1445,48 @@
             ok? (and cv (:peer-cert-der state)
                      (verify-certificate-verify (:peer-cert-der state) client? (transcript-hash state) (:scheme cv) (:sig cv)))]
         (if ok?
-          [(append-transcript state HS-CERTIFICATE-VERIFY body) []]
+          [(-> state
+               (assoc :cert-verified? true)
+               (append-transcript HS-CERTIFICATE-VERIFY body))
+           []]
           [(assoc (update state :diagnostics conj {:effect :diagnose :reason :invalid-certificate-verify}) :phase :failed) []]))
 
       (= msg-type HS-FINISHED)
-      (let [expected-secret (if client?
-                              (get-in state [:schedule :server-hs-traffic-secret])
-                              (get-in state [:schedule :client-hs-traffic-secret]))
-            expected-fin (compute-finished-verify-data expected-secret (transcript-hash state))]
-        (if-not (constant-time-bytes= body expected-fin)
-          [(assoc (update state :diagnostics conj {:effect :diagnose :reason :invalid-finished}) :phase :failed) []]
-          (let [s1 (append-transcript state HS-FINISHED body)]
-            (if client?
-              (let [app-secrets (derive-app-traffic-secrets (get-in s1 [:schedule :master-secret]) (transcript-hash s1))
-                    cert-body (encode-certificate-body (:cert-der s1))
-                    s2 (append-transcript s1 HS-CERTIFICATE cert-body)
-                    [s3 pkts-cert] (emit-encrypted-hs-packets s2 HS-CERTIFICATE cert-body)
-                    cv-sig (sign-certificate-verify (:priv-key s3) false (transcript-hash s3))
-                    cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
-                    s4 (append-transcript s3 HS-CERTIFICATE-VERIFY cv-body)
-                    [s5 pkts-cv] (emit-encrypted-hs-packets s4 HS-CERTIFICATE-VERIFY cv-body)
-                    c-fin-body (compute-finished-verify-data (get-in s5 [:schedule :client-hs-traffic-secret]) (transcript-hash s5))
-                    s6 (append-transcript s5 HS-FINISHED c-fin-body)
-                    [s7 pkts-fin] (emit-encrypted-hs-packets s6 HS-FINISHED c-fin-body)
-                    s8 (assoc s7
-                              :phase :finished
-                              :tx-app-keys (derive-traffic-keys (:client-app-secret app-secrets))
-                              :rx-app-keys (derive-traffic-keys (:server-app-secret app-secrets)))]
-                [s8 (vec (concat pkts-cert pkts-cv pkts-fin))])
-              ;; Server received valid Client Finished -> emit epoch-2 ACK & finish!
-              (let [ack-rec (encode-unified-record {:epoch 2
-                                                    :seq-num (:tx-ep2-seq s1)
-                                                    :key (get-in s1 [:tx-hs-keys :key])
-                                                    :iv (get-in s1 [:tx-hs-keys :iv])
-                                                    :sn-key (get-in s1 [:tx-hs-keys :sn-key])
-                                                    :content-type CONTENT-TYPE-ACK
-                                                    :plaintext (encode-ack-record [{:epoch 2 :seq (dec (:rx-ep2-next-seq s1))}])})]
-                [(assoc s1 :phase :finished :tx-ep2-seq (inc (:tx-ep2-seq s1))) [ack-rec]])))))
+      (if-not (and (:peer-cert-der state) (:cert-verified? state))
+        [(assoc (update state :diagnostics conj {:effect :diagnose :reason :unauthenticated-peer}) :phase :failed) []]
+        (let [expected-secret (if client?
+                                (get-in state [:schedule :server-hs-traffic-secret])
+                                (get-in state [:schedule :client-hs-traffic-secret]))
+              expected-fin (compute-finished-verify-data expected-secret (transcript-hash state))]
+          (if-not (constant-time-bytes= body expected-fin)
+            [(assoc (update state :diagnostics conj {:effect :diagnose :reason :invalid-finished}) :phase :failed) []]
+            (let [s1 (append-transcript state HS-FINISHED body)]
+              (if client?
+                (let [app-secrets (derive-app-traffic-secrets (get-in s1 [:schedule :master-secret]) (transcript-hash s1))
+                      cert-body (encode-certificate-body (:cert-der s1))
+                      s2 (append-transcript s1 HS-CERTIFICATE cert-body)
+                      [s3 pkts-cert] (emit-encrypted-hs-packets s2 HS-CERTIFICATE cert-body)
+                      cv-sig (sign-certificate-verify (:priv-key s3) false (transcript-hash s3))
+                      cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
+                      s4 (append-transcript s3 HS-CERTIFICATE-VERIFY cv-body)
+                      [s5 pkts-cv] (emit-encrypted-hs-packets s4 HS-CERTIFICATE-VERIFY cv-body)
+                      c-fin-body (compute-finished-verify-data (get-in s5 [:schedule :client-hs-traffic-secret]) (transcript-hash s5))
+                      s6 (append-transcript s5 HS-FINISHED c-fin-body)
+                      [s7 pkts-fin] (emit-encrypted-hs-packets s6 HS-FINISHED c-fin-body)
+                      s8 (assoc s7
+                                :phase :finished
+                                :tx-app-keys (derive-traffic-keys (:client-app-secret app-secrets))
+                                :rx-app-keys (derive-traffic-keys (:server-app-secret app-secrets)))]
+                  [s8 (vec (concat pkts-cert pkts-cv pkts-fin))])
+                ;; Server received valid Client Finished -> emit epoch-2 ACK & finish!
+                (let [ack-rec (encode-unified-record {:epoch 2
+                                                      :seq-num (:tx-ep2-seq s1)
+                                                      :key (get-in s1 [:tx-hs-keys :key])
+                                                      :iv (get-in s1 [:tx-hs-keys :iv])
+                                                      :sn-key (get-in s1 [:tx-hs-keys :sn-key])
+                                                      :content-type CONTENT-TYPE-ACK
+                                                      :plaintext (encode-ack-record [{:epoch 2 :seq (dec (:rx-ep2-next-seq s1))}])})]
+                  [(assoc s1 :phase :finished :tx-ep2-seq (inc (:tx-ep2-seq s1))) [ack-rec]]))))))
 
       :else [state []])))
 
@@ -1455,7 +1516,8 @@
             (if-not (:ok? dec-r)
               [(update state :diagnostics conj (:diagnose dec-r)) [] b/empty-bytes]
               (let [s1 (assoc state :rx-ep2-next-seq (inc (max (:rx-ep2-next-seq state) (:seq-num dec-r))))]
-                (if (= CONTENT-TYPE-HANDSHAKE (:content-type dec-r))
+                (cond
+                  (= CONTENT-TYPE-HANDSHAKE (:content-type dec-r))
                   (let [ing (ingest-handshake-fragment (:reassembler-ep2 s1) (:plaintext dec-r))]
                     (if-not (:ok? ing)
                       [(update s1 :diagnostics conj (:diagnose ing)) [] b/empty-bytes]
@@ -1465,6 +1527,14 @@
                                     [st' (into pkts p') app]))
                                 [s2 [] b/empty-bytes]
                                 (:completed ing)))))
+
+                  (= CONTENT-TYPE-ACK (:content-type dec-r))
+                  (let [ack-res (decode-ack-record (:plaintext dec-r))]
+                    (if (:ok? ack-res)
+                      [(update s1 :rx-acks into (:acks ack-res)) [] b/empty-bytes]
+                      [(update s1 :diagnostics conj (:diagnose ack-res)) [] b/empty-bytes]))
+
+                  :else
                   [s1 [] b/empty-bytes]))))
 
           (and (= ep-low 3) (:rx-app-keys state))
@@ -1481,6 +1551,13 @@
           :else
           [state [] b/empty-bytes]))
 
+      ;; Plaintext epoch-0 DTLS Alert (ContentType 21) while waiting for ServerHello -> DTLS 1.2 fallback signal
+      (and (:client-mode state)
+           (= :wait-server-hello (:phase state))
+           (>= n 13)
+           (= CONTENT-TYPE-ALERT (b/bget-u8 in-bytes 0)))
+      [(assoc state :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) [] b/empty-bytes]
+
       ;; Plaintext epoch-0 DTLS record (ContentType 22 = Handshake)
       (and (>= n 13) (= CONTENT-TYPE-HANDSHAKE (b/bget-u8 in-bytes 0)))
       (let [flen (read-u16 in-bytes 11)]
@@ -1496,6 +1573,9 @@
                             (and (not (:client-mode st)) (= msg-type HS-CLIENT-HELLO))
                             (let [[st' p'] (process-server-client-hello st body)]
                               [st' (into pkts p') app])
+
+                            (and (:client-mode st) (= msg-type HS-HELLO-VERIFY-REQUEST))
+                            [(assoc st :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) pkts app]
 
                             (and (:client-mode st) (= msg-type HS-SERVER-HELLO))
                             (let [[st' p'] (process-client-server-hello st body)]

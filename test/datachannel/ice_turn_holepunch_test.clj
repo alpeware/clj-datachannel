@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [datachannel.api :as api]
             [datachannel.core :as dc]
+            [datachannel.dtls :as dtls]
             [datachannel.sdp :as sdp]
             [datachannel.stun :as stun]
             [datachannel.turn :as turn])
@@ -333,8 +334,8 @@
             now-ms 1000000
             init-b (-> (dc/handle-timeout client-b :stun/keepalive now-ms nil) (dc/serialize-network-out))
             init-a (-> (dc/handle-timeout client-a :stun/keepalive now-ms nil) (dc/serialize-network-out))
-            _ (.beginHandshake (:dtls/engine client-a))
-            _ (.beginHandshake (:dtls/engine client-b))
+            _ (dtls/begin-handshake! (:dtls/engine client-a))
+            _ (dtls/begin-handshake! (:dtls/engine client-b))
             init-a (-> (dc/handle-timeout (:new-state init-a) :dtls/flight-timeout now-ms (:dtls/engine (:new-state init-a)))
                        (dc/serialize-network-out)
                        (update :app-events into (:app-events init-a []))

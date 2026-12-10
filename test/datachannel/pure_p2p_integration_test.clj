@@ -1,6 +1,7 @@
 (ns datachannel.pure-p2p-integration-test
   (:require [clojure.test :refer [deftest is testing]]
-            [datachannel.core :as dc])
+            [datachannel.core :as dc]
+            [datachannel.dtls :as dtls])
   (:import [java.nio ByteBuffer]))
 
 (defn- bb->bytes [^ByteBuffer bb]
@@ -100,8 +101,8 @@
                          (dc/serialize-network-out))
 
           ;; Start DTLS flight on the client
-          _ (.beginHandshake (:dtls/engine client-a))
-          _ (.beginHandshake (:dtls/engine client-b))
+          _ (dtls/begin-handshake! (:dtls/engine client-a))
+          _ (dtls/begin-handshake! (:dtls/engine client-b))
           init-res-a (-> (dc/handle-timeout (:new-state init-res-a) :dtls/flight-timeout now-ms (:dtls/engine (:new-state init-res-a)))
                          (dc/serialize-network-out)
                          (update :app-events into (:app-events init-res-a []))

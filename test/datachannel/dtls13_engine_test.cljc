@@ -13,6 +13,7 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datachannel.buffer :as b]
+            [datachannel.core :as core]
             [datachannel.dtls :as dtls]
             [datachannel.dtls13 :as dtls13]))
 
@@ -187,6 +188,99 @@
       (is (true? (:client-finished? hs)))
       (is (true? (:server-finished? hs)))
       (is (= "1.2" (dtls/negotiated-version s-eng)))
+      (is (not= "x25519" (dtls/negotiated-group s-eng)))
       (is (true? (dtls/verify-peer-fingerprint s-eng (:fingerprint c-cert))))
       (is (or (= :ok (:status unwrapped)) (= "OK" (str (:status unwrapped)))))
       (is (bytes= plain (:bytes unwrapped))))))
+
+(deftest dtls13-unauthenticated-finished-fail-closed-test
+  (testing "Lumen seq 390 H1: HS-FINISHED without Certificate + CertificateVerify fails closed with :unauthenticated-peer"
+    (let [c-cert (dtls/generate-cert)
+          s-cert (dtls/generate-cert)
+          c-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert c-cert))
+                           :priv-key (:key c-cert)}
+                     :cljs (dtls/create-ssl-context (:cert c-cert) (:key c-cert)))
+          s-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert s-cert))
+                           :priv-key (:key s-cert)}
+                     :cljs (dtls/create-ssl-context (:cert s-cert) (:key s-cert)))
+          c0 (dtls13/init-dtls13-state (assoc c-creds :client-mode true))
+          s0 (dtls13/init-dtls13-state (assoc s-creds :client-mode false))
+          [c1 ch-pkts _] (dtls13/step-dtls13 c0 b/empty-bytes)
+          [s1 s-flight _] (reduce (fn [[st pkts _] p]
+                                    (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                                      [st' (into pkts p') a']))
+                                  [s0 [] b/empty-bytes]
+                                  ch-pkts)
+          ;; Feed ONLY plaintext ServerHello (epoch 0) to client, skipping EncryptedExtensions/Certificate/CertificateVerify
+          sh-pkts (filterv #(= dtls13/CONTENT-TYPE-HANDSHAKE (b/bget-u8 % 0)) s-flight)
+          [c2 _ _] (reduce (fn [[st pkts _] p]
+                             (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                               [st' (into pkts p') a']))
+                           [c1 [] b/empty-bytes]
+                           sh-pkts)
+          ;; Craft a cryptographically valid Finished over current transcript (ClientHello + ServerHello)
+          ;; WITHOUT ever sending Certificate or CertificateVerify
+          th (b/sha256-bytes (b/bconcat (:transcript c2)))
+          fin-body (dtls13/compute-finished-verify-data (get-in c2 [:schedule :server-hs-traffic-secret]) th)
+          fin-frag (first (dtls13/fragment-handshake-msg dtls13/HS-FINISHED 1 fin-body dtls13/DEFAULT-MAX-DATAGRAM-BYTES))
+          forged-fin-rec (dtls13/encode-unified-record {:epoch 2
+                                                        :seq-num 0
+                                                        :key (get-in s1 [:tx-hs-keys :key])
+                                                        :iv (get-in s1 [:tx-hs-keys :iv])
+                                                        :sn-key (get-in s1 [:tx-hs-keys :sn-key])
+                                                        :content-type dtls13/CONTENT-TYPE-HANDSHAKE
+                                                        :plaintext fin-frag})
+          [c3 _ _] (dtls13/step-dtls13 c2 forged-fin-rec)]
+      (is (= :failed (:phase c3)))
+      (is (some #(= :unauthenticated-peer (:reason %)) (:diagnostics c3))))))
+
+(deftest dtls13-client-auto-fallback-to-dtls12-server-test
+  (testing "Lumen seq 390 M1: `:dtls-version :auto` client falls back cleanly against legacy 2-arity DTLS 1.2 server"
+    (let [c-cert (dtls/generate-cert)
+          s-cert (dtls/generate-cert)
+          c-ctx (dtls/create-ssl-context (:cert c-cert) (:key c-cert))
+          s-ctx (dtls/create-ssl-context (:cert s-cert) (:key s-cert))
+          c-eng (dtls/create-engine c-ctx true {:dtls-version :auto})
+          s-eng (dtls/create-engine s-ctx false)
+          hs (drive-handshake c-eng s-eng)
+          plain (b/utf8->bytes "auto-client-dtls12-server-ok")
+          wrapped (dtls/wrap-app-data c-eng plain)
+          unwrapped (dtls/unwrap-packet s-eng (:bytes wrapped))]
+      (is (true? (:client-finished? hs)))
+      (is (true? (:server-finished? hs)))
+      (is (= "1.2" (dtls/negotiated-version c-eng)))
+      (is (not= "x25519" (dtls/negotiated-group c-eng)))
+      (is (true? (dtls/verify-peer-fingerprint c-eng (:fingerprint s-cert))))
+      (is (true? (dtls/verify-peer-fingerprint s-eng (:fingerprint c-cert))))
+      (is (or (= :ok (:status unwrapped)) (= "OK" (str (:status unwrapped)))))
+      (is (bytes= plain (:bytes unwrapped))))))
+
+(deftest dtls13-rfc8446-signature-algorithms-and-rsa-pss-test
+  (testing "Lumen seq 390 M2: ClientHello advertises signature_algorithms (0x000D) and CertificateVerify uses RFC 8446 §4.2.3 rsa_pss_rsae_sha256 (0x0804) / ecdsa_secp256r1_sha256 (0x0403)"
+    (let [ch-body (dtls13/encode-client-hello-body {:random (b/alloc-bytes 32)
+                                                    :versions [dtls13/DTLS-VERSION-1-3 dtls13/DTLS-VERSION-1-2]
+                                                    :groups [dtls13/GROUP-X25519MLKEM768 dtls13/GROUP-X25519]
+                                                    :key-shares [{:group dtls13/GROUP-X25519
+                                                                  :key-exchange (b/alloc-bytes 32)}]})
+          parsed (dtls13/parse-client-hello-body ch-body)
+          cert (dtls/generate-cert)
+          cert-der #?(:clj (.getEncoded ^java.security.cert.X509Certificate (:cert cert))
+                      :cljs (:cert cert))
+          th (b/sha256-bytes (b/utf8->bytes "rfc8446-cv-test"))
+          signed (dtls13/sign-certificate-verify (:key cert) true th)]
+      (is (true? (:ok? parsed)))
+      (is (= [dtls13/SIG-ECDSA-SECP256R1-SHA256 dtls13/SIG-RSA-PSS-RSAE-SHA256]
+             (:signature-algorithms parsed)))
+      (is (not= 0x0401 (:scheme signed)))
+      (is (contains? #{dtls13/SIG-ECDSA-SECP256R1-SHA256 dtls13/SIG-RSA-PSS-RSAE-SHA256}
+                     (:scheme signed)))
+      (is (true? (dtls13/verify-certificate-verify cert-der true th (:scheme signed) (:sig signed))))
+      ;; Forbidden TLS 1.2 PKCS#1 v1.5 scheme 0x0401 MUST be rejected
+      (is (false? (dtls13/verify-certificate-verify cert-der true th 0x0401 (:sig signed)))))))
+
+(deftest core-create-connection-dtls13-default-wiring-test
+  (testing "Lumen seq 390 H2: datachannel.core/create-connection wires 3-arity DTLS 1.3 :auto by default"
+    (let [conn-default (core/create-connection {:ice-role :controlling} true)
+          conn-legacy (core/create-connection {:ice-role :controlling :dtls-version :dtls-1.2} true)]
+      (is (satisfies? dtls/IDtlsNegotiationInfo (:dtls/engine conn-default)))
+      (is (not (satisfies? dtls/IDtlsNegotiationInfo (:dtls/engine conn-legacy)))))))

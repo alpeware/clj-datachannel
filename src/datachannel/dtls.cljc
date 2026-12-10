@@ -1053,7 +1053,7 @@
                  (doseq [[hdr frag] pend]
                    (process-epoch1-record! hdr frag out-packets-atom app-chunks-atom)))))
            process-single-hs!
-           (fn [{:keys [msg-type ^js body full-hs]} out-packets-atom app-chunks-atom]
+           (fn [{:keys [msg-type msg-seq ^js body full-hs]} out-packets-atom app-chunks-atom]
              (let [st @st-atom]
                (if (:client-mode? st)
                  (case msg-type
@@ -1180,7 +1180,7 @@
                        (let [hvr-body (js/Buffer.concat #js [(js/Buffer.from #js [0xFE 0xFD (.-length exp-cookie)]) exp-cookie])
                              hvr-hs (wrap-dtls-handshake 3 0 hvr-body)
                              hvr-rec (wrap-dtls-record 22 0 (:epoch0-seq st) hvr-hs)]
-                         (swap! st-atom #(-> % (update :epoch0-seq inc) (assoc :expected-seq-in 1 :last-flight [hvr-rec])))
+                         (swap! st-atom #(-> % (update :epoch0-seq inc) (assoc :expected-seq-in (inc msg-seq) :last-flight [hvr-rec])))
                          (swap! out-packets-atom conj hvr-rec))
                        (let [p-cs (+ 36 sid-len c-len)
                              cs-len (.readUInt16BE body p-cs)
@@ -1242,7 +1242,7 @@
                                 :transcript [full-hs sh-hs cert-hs ske-hs cr-hs shd-hs]
                                 :msg-seq-out 6
                                 :epoch0-seq (+ r0 5)
-                                :expected-seq-in 2
+                                :expected-seq-in (inc msg-seq)
                                 :last-flight fl)
                          (swap! out-packets-atom into fl))))
 
@@ -1276,13 +1276,18 @@
              (loop []
                (let [st @st-atom
                      exp (:expected-seq-in st)
-                     m (get (:pending-hs st) exp)]
+                     hvr-retry (when (and (:client-mode? st)
+                                          (nil? (:peer-pub-key st))
+                                          (= 3 (:msg-type (get (:pending-hs st) 0))))
+                                 0)
+                     seq-k (or hvr-retry exp)
+                     m (get (:pending-hs st) seq-k)]
                  (when m
                    (swap! st-atom
                           (fn [s]
                             (-> s
-                                (update :pending-hs dissoc exp)
-                                (assoc :expected-seq-in (inc exp)))))
+                                (update :pending-hs dissoc seq-k)
+                                (assoc :expected-seq-in (if hvr-retry 1 (inc exp))))))
                    (process-single-hs! m out-packets-atom app-chunks-atom)
                    (recur)))))
            reassemble-and-enqueue-hs!
@@ -1523,7 +1528,13 @@
       (-negotiated-group [_]
         (let [{:keys [mode state]} @st-atom]
           (if (= mode :dtls12-fallback)
-            "x25519"
+            (or #?(:clj (let [fallback-engine (:fallback-engine @st-atom)]
+                          (when (instance? SSLEngine fallback-engine)
+                            (let [cs (try (.getCipherSuite (.getSession ^SSLEngine fallback-engine))
+                                          (catch Exception _ nil))]
+                              (when (and cs (not= cs "SSL_NULL_WITH_NULL_NULL"))
+                                cs)))))
+                "ecdhe")
             (when-let [g (:negotiated-group state)]
               (dtls13/group-id->name g)))))
 
@@ -1554,15 +1565,24 @@
                                    :state s'
                                    :buffered-ch []
                                    :fallback-engine fb})
-                  ;; Replay all buffered initial ClientHello datagrams from byte 0
-                  (reduce (fn [acc pkt]
-                            (let [r (handshake-step fb pkt)]
-                              {:status (:status r)
-                               :finished? (:finished? r)
-                               :packets (into (:packets acc) (:packets r))
-                               :app-data (if (pos? (b/blength (:app-data r))) (:app-data r) (:app-data acc))}))
-                          {:status :need-unwrap :finished? false :packets [] :app-data b/empty-bytes}
-                          buf-ch))
+                  (if client-mode
+                    ;; Client :auto fallback: prime DTLS 1.2 client state and feed the triggering
+                    ;; server datagram (e.g. HelloVerifyRequest) so the fallback engine advances
+                    ;; past record seq=0 and negotiates DTLS 1.2 cleanly.
+                    (let [r0 (handshake-step fb b/empty-bytes)
+                          r1 (when (pos? (b/blength in-bytes))
+                               (try (handshake-step fb in-bytes)
+                                    (catch #?(:clj Throwable :cljs :default) _ nil)))]
+                      (if (seq (:packets r1)) r1 r0))
+                    ;; Server :auto fallback: replay all buffered initial ClientHello datagrams from byte 0
+                    (reduce (fn [acc pkt]
+                              (let [r (handshake-step fb pkt)]
+                                {:status (:status r)
+                                 :finished? (:finished? r)
+                                 :packets (into (:packets acc) (:packets r))
+                                 :app-data (if (pos? (b/blength (:app-data r))) (:app-data r) (:app-data acc))}))
+                            {:status :need-unwrap :finished? false :packets [] :app-data b/empty-bytes}
+                            buf-ch)))
                 (do
                   (swap! st-atom assoc :state s' :buffered-ch buf-ch)
                   {:status (cond

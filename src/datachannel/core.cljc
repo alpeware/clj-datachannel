@@ -458,7 +458,10 @@
                                                           :rng (when rng (b/fork-rng rng :dtls)))))
                    (when (and (:cert cert-data) (:key cert-data))
                      (let [ctx (dtls/create-ssl-context (:cert cert-data) (:key cert-data))]
-                       (dtls/create-engine ctx client-mode?))))
+                       (dtls/create-engine ctx client-mode?
+                                           {:dtls-version (or (:dtls-version options) :auto)
+                                            :supported-groups (:supported-groups options)
+                                            :kem-provider (:kem-provider options)}))))
         local-ver-tag (or (:local-ver-tag options)
                           (if rng
                             (inc (b/random-int 2147483646 rng))

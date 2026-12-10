@@ -2,7 +2,8 @@
   (:require [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
-            [datachannel.core :as dc])
+            [datachannel.core :as dc]
+            [datachannel.dtls :as dtls])
   (:import [java.nio ByteBuffer]))
 
 (defn- bb->bytes [^ByteBuffer bb]
@@ -135,8 +136,8 @@
                       init-res-a (-> (dc/handle-timeout client-a :stun/keepalive now-ms nil)
                                      (dc/serialize-network-out))
 
-                      _ (.beginHandshake (:dtls/engine client-a))
-                      _ (.beginHandshake (:dtls/engine client-b))
+                      _ (dtls/begin-handshake! (:dtls/engine client-a))
+                      _ (dtls/begin-handshake! (:dtls/engine client-b))
                       init-res-a (-> (dc/handle-timeout (:new-state init-res-a) :dtls/flight-timeout now-ms (:dtls/engine (:new-state init-res-a)))
                                      (dc/serialize-network-out)
                                      (update :app-events into (:app-events init-res-a []))

@@ -96,8 +96,8 @@
 
           ;; Trigger the engine handshake immediately so it's guaranteed to be evaluating DTLS
           ;; state by the time network packets arrive
-          _ (.beginHandshake (:dtls/engine client-a))
-          _ (.beginHandshake (:dtls/engine client-b))
+          _ (dtls/begin-handshake! (:dtls/engine client-a))
+          _ (dtls/begin-handshake! (:dtls/engine client-b))
 
           init-res-b (-> (dc/handle-timeout client-b :stun/keepalive now-ms (:dtls/engine client-b))
                          (dc/serialize-network-out))
