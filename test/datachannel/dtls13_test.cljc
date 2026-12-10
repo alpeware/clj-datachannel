@@ -36,7 +36,7 @@
       (is (= "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
              (b/bytes->hex okm)))))
 
-  (testing "RFC 9147 §4.2 / RFC 8446 §5.3 AEAD nonce is IV XOR (0x0000 || 48-bit seq_num), excluding epoch"
+  (testing "Spec-derived RFC 9147 §4.2 / RFC 8446 §5.3 AEAD nonce vector: IV XOR (0x0000 || 48-bit seq_num), excluding epoch"
     (let [iv (hex->bytes "000102030405060708090a0b")
           n0 (dtls13/build-record-nonce iv 0)
           n1 (dtls13/build-record-nonce iv 0x010203040506)]

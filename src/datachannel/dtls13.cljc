@@ -351,6 +351,9 @@
 (defn decode-unified-record
   "Decodes and authenticates an RFC 9147 DTLS 1.3 unified-header record (`0010 11EE`),
    reconstructing the full 48-bit sequence number via `:next-rx-seq` (RFC 9147 §4.2.2).
+   Caller maintenance contract (`Axiom seq 1896 L3`): maintain per-epoch `:next-rx-seq`
+   updated as `(inc (max next-rx-seq (:seq-num res)))` after each authenticated record, and
+   reset `:next-rx-seq` to `0` on every epoch transition.
    Returns `{:ok? true :epoch :seq-num :content-type :plaintext}` or fail-closed `:diagnose`."
   [record-bytes {:keys [epoch key iv sn-key next-rx-seq]}]
   (let [rlen (b/blength record-bytes)]
@@ -645,15 +648,17 @@
 (defprotocol IDtlsKemProvider
   "Pluggable FIPS 203 ML-KEM-768 provider for `clj-datachannel` DTLS 1.3 `0x11EC`.
    Runtime precedence: (1) explicit caller-injected provider -> (2) JDK 25+ native JCA ->
-   (3) BouncyCastle 1.87 runtime reflection probe on JVM; vendored `@noble/post-quantum` on Node.js."
+   (3) BouncyCastle 1.87 runtime reflection probe on JVM; vendored `@noble/post-quantum` on Node.js.
+   Note (`Axiom seq 1896 L2`): `:dk` is provider-opaque (`86 B` PKCS#8 seed on JDK 25+ native,
+   `2,400 B` raw on BC 1.87 / Noble JS); callers must always pair `:dk` with the same provider."
   (kem-name [provider]
     "Returns provider identifier keyword.")
   (mlkem768-keypair [provider]
-    "Generates a fresh ML-KEM-768 keypair `{:ek <1184 B> :dk <2400 B>}`.")
+    "Generates a fresh ML-KEM-768 keypair `{:ek <1184 B> :dk <provider-opaque>}`.")
   (mlkem768-encapsulate [provider ek-bytes]
     "Encapsulates to `ek-bytes` (1,184 B), returning `{:ct <1088 B> :ss <32 B>}`.")
   (mlkem768-decapsulate [provider dk-bytes ct-bytes]
-    "Decapsulates `ct-bytes` (1,088 B) with `dk-bytes` (2,400 B), returning `{:ss <32 B>}`."))
+    "Decapsulates `ct-bytes` (1,088 B) with provider-paired `dk-bytes`, returning `{:ss <32 B>}`."))
 
 #?(:cljs
    (defn make-noble-kem-provider
@@ -774,3 +779,759 @@
   []
   #?(:clj (or (try-jdk-kem-provider) (try-bc-kem-provider))
      :cljs (make-noble-kem-provider)))
+
+;; =============================================================================
+;; 9. Portable X25519 Ephemeral Key Exchange & CertificateVerify (JVM + Node.js)
+;; =============================================================================
+
+#?(:clj
+   (def ^:private x25519-spki-header
+     "12-byte X.509 SPKI DER prefix for X25519 (OID 1.3.101.110)."
+     (b/bytes-from-seq [0x30 0x2A 0x30 0x05 0x06 0x03 0x2B 0x65 0x6E 0x03 0x21 0x00])))
+
+(defn x25519-keypair
+  "Generates an ephemeral X25519 keypair `{:pub <32 B raw> :priv <platform-private-key>}`."
+  []
+  #?(:clj
+     (let [kpg (java.security.KeyPairGenerator/getInstance "X25519")
+           kp (.generateKeyPair kpg)
+           spki (.getEncoded (.getPublic kp))
+           raw-pub (b/bslice spki (- (b/blength spki) 32) (b/blength spki))]
+       {:pub raw-pub :priv (.getPrivate kp)})
+     :cljs
+     (let [kp (.generateKeyPairSync node-crypto "x25519")
+           spki (.export (.-publicKey kp) #js {:type "spki" :format "der"})
+           raw-pub (js/Uint8Array. (.subarray spki (- (.-length spki) 32)))]
+       {:pub raw-pub :priv (.-privateKey kp)})))
+
+(defn x25519-dh
+  "Computes the 32-byte X25519 shared secret from local `:priv` and remote `peer-pub32`."
+  [priv peer-pub32]
+  (when (= 32 (b/blength peer-pub32))
+    #?(:clj
+       (let [kf (java.security.KeyFactory/getInstance "X25519")
+             pub (.generatePublic kf (java.security.spec.X509EncodedKeySpec.
+                                      (b/bconcat [x25519-spki-header peer-pub32])))
+             ka (javax.crypto.KeyAgreement/getInstance "X25519")]
+         (.init ka ^java.security.PrivateKey priv)
+         (.doPhase ka pub true)
+         (.generateSecret ka))
+       :cljs
+       (let [spki (js/Buffer.concat #js [(js/Buffer.from #js [0x30 0x2A 0x30 0x05 0x06 0x03 0x2B 0x65 0x6E 0x03 0x21 0x00])
+                                         (js/Buffer.from peer-pub32)])
+             peer-key (.createPublicKey node-crypto #js {:key spki :format "der" :type "spki"})
+             ss (.diffieHellman node-crypto #js {:privateKey priv :publicKey peer-key})]
+         (js/Uint8Array. ss)))))
+
+(defn- cert-verify-input
+  "RFC 8446 §4.4.3 CertificateVerify signing content: 64*0x20 || context-str || 0x00 || transcript-hash."
+  [server? transcript-hash]
+  (let [pad64 (b/bytes-from-seq (repeat 64 0x20))
+        ctx-str (b/utf8->bytes (if server?
+                                 "TLS 1.3, server CertificateVerify"
+                                 "TLS 1.3, client CertificateVerify"))]
+    (b/bconcat [pad64 ctx-str (b/bytes-from-seq [0]) transcript-hash])))
+
+(defn sign-certificate-verify
+  "Signs RFC 8446 §4.4.3 CertificateVerify transcript using the local DTLS private key."
+  [priv-key server? transcript-hash]
+  (let [msg (cert-verify-input server? transcript-hash)]
+    #?(:clj
+       (let [alg (case (.getAlgorithm ^java.security.PrivateKey priv-key)
+                   "EC" "SHA256withECDSA"
+                   "Ed25519" "Ed25519"
+                   "SHA256withRSA")
+             sig (java.security.Signature/getInstance alg)]
+         (.initSign sig ^java.security.PrivateKey priv-key)
+         (.update sig ^bytes msg)
+         {:scheme (if (= alg "SHA256withECDSA") 0x0403 0x0401)
+          :sig (.sign sig)})
+       :cljs
+       (let [ktype (.-asymmetricKeyType priv-key)
+             sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg) priv-key)]
+         {:scheme (if (= ktype "ec") 0x0403 0x0401)
+          :sig (js/Uint8Array. sig-buf)}))))
+
+(defn verify-certificate-verify
+  "Verifies RFC 8446 §4.4.3 CertificateVerify signature against peer's DER X.509 certificate."
+  [peer-cert-der server? transcript-hash scheme sig-bytes]
+  (let [msg (cert-verify-input server? transcript-hash)]
+    (try
+      #?(:clj
+         (let [cf (java.security.cert.CertificateFactory/getInstance "X.509")
+               cert (.generateCertificate cf (java.io.ByteArrayInputStream. ^bytes peer-cert-der))
+               pub (.getPublicKey cert)
+               alg (cond
+                     (= scheme 0x0403) "SHA256withECDSA"
+                     (= (.getAlgorithm pub) "EC") "SHA256withECDSA"
+                     :else "SHA256withRSA")
+               verifier (java.security.Signature/getInstance alg)]
+           (.initVerify verifier pub)
+           (.update verifier ^bytes msg)
+           (boolean (.verify verifier ^bytes sig-bytes)))
+         :cljs
+         (let [x509 (new (.-X509Certificate node-crypto) (js/Buffer.from peer-cert-der))]
+           (and (some? scheme)
+                (boolean (.verify node-crypto "sha256" (js/Buffer.from msg) (.-publicKey x509) (js/Buffer.from sig-bytes))))))
+      (catch #?(:clj Throwable :cljs :default) _ false))))
+
+;; =============================================================================
+;; 10. Pure RFC 9147 DTLS 1.3 Handshake Codec & State Machine
+;; =============================================================================
+
+(def ^:const HS-CLIENT-HELLO "DTLS 1.3 ClientHello handshake type (1)." 1)
+(def ^:const HS-SERVER-HELLO "DTLS 1.3 ServerHello handshake type (2)." 2)
+(def ^:const HS-ENCRYPTED-EXTENSIONS "DTLS 1.3 EncryptedExtensions handshake type (8)." 8)
+(def ^:const HS-CERTIFICATE "DTLS 1.3 Certificate handshake type (11)." 11)
+(def ^:const HS-CERTIFICATE-VERIFY "DTLS 1.3 CertificateVerify handshake type (15)." 15)
+(def ^:const HS-FINISHED "DTLS 1.3 Finished handshake type (20)." 20)
+
+(def ^:const EXT-SUPPORTED-GROUPS "TLS supported_groups extension type (0x000A)." 0x000A)
+(def ^:const EXT-SUPPORTED-VERSIONS "TLS supported_versions extension type (0x002B)." 0x002B)
+(def ^:const EXT-KEY-SHARE "TLS key_share extension type (0x0033)." 0x0033)
+
+(defn group-id->name
+  "Maps IANA NamedGroup codepoint to human-readable diagnostic string."
+  [g]
+  (cond
+    (= g GROUP-X25519MLKEM768) "X25519MLKEM768"
+    (= g GROUP-X25519) "x25519"
+    (= g GROUP-SECP256R1) "secp256r1"
+    :else (str g)))
+
+(defn derive-app-traffic-secrets
+  "RFC 8446 §7.1 derives epoch-3 application traffic secrets from `master-secret`
+   and the transcript hash through Server Finished."
+  [master-secret transcript-hash]
+  {:client-app-secret (derive-secret master-secret "c ap traffic" transcript-hash)
+   :server-app-secret (derive-secret master-secret "s ap traffic" transcript-hash)})
+
+(defn compute-finished-verify-data
+  "RFC 8446 §4.4.4 computes `HMAC-SHA256(finished_key, transcript_hash)`."
+  [traffic-secret transcript-hash]
+  (let [finished-key (hkdf-expand-label traffic-secret "finished" b/empty-bytes 32)]
+    (b/hmac-sha256 finished-key transcript-hash)))
+
+(defn wrap-plaintext-record
+  "Wraps a DTLS epoch-0 plaintext record with `legacy_record_version = 0xFEFD` (RFC 9147 §5.1)."
+  [content-type epoch seq-num fragment]
+  (let [flen (b/blength fragment)
+        hdr (b/alloc-bytes 13)]
+    (b/bset-u8! hdr 0 (bit-and (long content-type) 0xFF))
+    (write-u16! hdr 1 DTLS-VERSION-1-2)
+    (write-u16! hdr 3 epoch)
+    ;; 48-bit seq_num in bytes 5..10
+    (loop [i 5
+           rem-s (long seq-num)]
+      (when (>= i 0)
+        (b/bset-u8! hdr (+ 5 i) (int (mod rem-s 256)))
+        (recur (dec i) (quot rem-s 256))))
+    (write-u16! hdr 11 flen)
+    (b/bconcat [hdr fragment])))
+
+(defn- encode-ext
+  [ext-type data-bytes]
+  (let [n (b/blength data-bytes)
+        hdr (b/alloc-bytes 4)]
+    (write-u16! hdr 0 ext-type)
+    (write-u16! hdr 2 n)
+    (b/bconcat [hdr data-bytes])))
+
+(defn- encode-vec16
+  [body-bytes]
+  (let [hdr (b/alloc-bytes 2)]
+    (write-u16! hdr 0 (b/blength body-bytes))
+    (b/bconcat [hdr body-bytes])))
+
+(defn- encode-hs-for-transcript
+  "Canonical TLS 1.3 handshake message bytes (4-byte header: type + u24 len + body) for transcript hashing."
+  [msg-type body]
+  (let [hdr (b/alloc-bytes 4)]
+    (b/bset-u8! hdr 0 (bit-and (long msg-type) 0xFF))
+    (write-u24! hdr 1 (b/blength body))
+    (b/bconcat [hdr body])))
+
+(defn- parse-extensions
+  [bs off end]
+  (loop [pos off
+         exts {}]
+    (if (> (+ pos 4) end)
+      exts
+      (let [etype (read-u16 bs pos)
+            elen (read-u16 bs (+ pos 2))
+            vstart (+ pos 4)
+            vend (+ vstart elen)]
+        (if (> vend end)
+          exts
+          (recur vend (assoc exts etype (b/bslice bs vstart vend))))))))
+
+(defn encode-client-hello-body
+  "Encodes RFC 9147 DTLS 1.3 ClientHello body (`legacy_version = 0xFEFD`, `supported_versions`,
+   `supported_groups`, and `key_share` entries `[{:group g :key-exchange bytes} ...]`)."
+  [{:keys [random versions groups key-shares]}]
+  (let [sv-bytes (let [buf (b/alloc-bytes (+ 1 (* 2 (count versions))))]
+                   (b/bset-u8! buf 0 (* 2 (count versions)))
+                   (doseq [[idx v] (map-indexed vector versions)]
+                     (write-u16! buf (+ 1 (* 2 idx)) v))
+                   buf)
+        sg-bytes (let [buf (b/alloc-bytes (+ 2 (* 2 (count groups))))]
+                   (write-u16! buf 0 (* 2 (count groups)))
+                   (doseq [[idx g] (map-indexed vector groups)]
+                     (write-u16! buf (+ 2 (* 2 idx)) g))
+                   buf)
+        ks-entries (b/bconcat
+                    (for [{:keys [group key-exchange]} key-shares]
+                      (let [hdr (b/alloc-bytes 4)]
+                        (write-u16! hdr 0 group)
+                        (write-u16! hdr 2 (b/blength key-exchange))
+                        (b/bconcat [hdr key-exchange]))))
+        ks-bytes (encode-vec16 ks-entries)
+        exts (encode-vec16 (b/bconcat [(encode-ext EXT-SUPPORTED-VERSIONS sv-bytes)
+                                       (encode-ext EXT-SUPPORTED-GROUPS sg-bytes)
+                                       (encode-ext EXT-KEY-SHARE ks-bytes)]))
+        fixed (b/bytes-from-seq [0xFE 0xFD]) ;; legacy_version = DTLS 1.2
+        tail (b/bytes-from-seq [0x00 ;; session_id len = 0
+                                0x00 ;; cookie len = 0
+                                0x00 0x02 0x13 0x01 ;; cipher_suites = [TLS_AES_128_GCM_SHA256]
+                                0x01 0x00])] ;; compression = [null]
+    (b/bconcat [fixed random tail exts])))
+
+(defn parse-client-hello-body
+  "Parses a DTLS ClientHello body, returning `{:ok? true :legacy-version :random :versions :groups :key-shares}`."
+  [body]
+  (let [n (b/blength body)]
+    (if (< n 42)
+      (fail-diagnose :malformed-client-hello {:length n})
+      (let [legacy-v (read-u16 body 0)
+            random (b/bslice body 2 34)
+            sid-len (b/bget-u8 body 34)
+            pos1 (+ 35 sid-len)]
+        (if (>= pos1 n)
+          (fail-diagnose :malformed-client-hello)
+          (let [cookie-len (b/bget-u8 body pos1)
+                pos2 (+ pos1 1 cookie-len)]
+            (if (> (+ pos2 2) n)
+              (fail-diagnose :malformed-client-hello)
+              (let [cs-len (read-u16 body pos2)
+                    pos3 (+ pos2 2 cs-len)]
+                (if (>= pos3 n)
+                  (fail-diagnose :malformed-client-hello)
+                  (let [comp-len (b/bget-u8 body pos3)
+                        pos4 (+ pos3 1 comp-len)
+                        exts (if (<= (+ pos4 2) n)
+                               (let [ext-len (read-u16 body pos4)]
+                                 (parse-extensions body (+ pos4 2) (min n (+ pos4 2 ext-len))))
+                               {})
+                        sv-raw (get exts EXT-SUPPORTED-VERSIONS)
+                        versions (if (and sv-raw (>= (b/blength sv-raw) 3))
+                                   (let [vlen (b/bget-u8 sv-raw 0)]
+                                     (mapv #(read-u16 sv-raw (+ 1 (* 2 %))) (range (quot vlen 2))))
+                                   [legacy-v])
+                        sg-raw (get exts EXT-SUPPORTED-GROUPS)
+                        groups (if (and sg-raw (>= (b/blength sg-raw) 4))
+                                 (let [glen (read-u16 sg-raw 0)]
+                                   (mapv #(read-u16 sg-raw (+ 2 (* 2 %))) (range (quot glen 2))))
+                                 [])
+                        ks-raw (get exts EXT-KEY-SHARE)
+                        key-shares (if (and ks-raw (>= (b/blength ks-raw) 2))
+                                     (let [klen (read-u16 ks-raw 0)
+                                           kend (min (b/blength ks-raw) (+ 2 klen))]
+                                       (loop [p 2
+                                              acc {}]
+                                         (if (> (+ p 4) kend)
+                                           acc
+                                           (let [g (read-u16 ks-raw p)
+                                                 gl (read-u16 ks-raw (+ p 2))
+                                                 ve (+ p 4 gl)]
+                                             (if (> ve kend)
+                                               acc
+                                               (recur ve (assoc acc g (b/bslice ks-raw (+ p 4) ve))))))))
+                                     {})]
+                    {:ok? true
+                     :legacy-version legacy-v
+                     :random random
+                     :versions versions
+                     :groups groups
+                     :key-shares key-shares}))))))))))
+
+(defn client-hello-offers-dtls13?
+  "Returns true if raw ClientHello handshake body offers DTLS 1.3 (`0xFEFC`) in `supported_versions`."
+  [ch-body]
+  (let [p (parse-client-hello-body ch-body)]
+    (boolean (and (:ok? p) (some #(= % DTLS-VERSION-1-3) (:versions p))))))
+
+(defn encode-server-hello-body
+  "Encodes RFC 9147 DTLS 1.3 ServerHello body (`legacy_version = 0xFEFD`, `supported_versions = 0xFEFC`,
+   and selected `key_share`)."
+  [{:keys [random group key-exchange]}]
+  (let [sv-bytes (let [b2 (b/alloc-bytes 2)] (write-u16! b2 0 DTLS-VERSION-1-3) b2)
+        ks-hdr (b/alloc-bytes 4)
+        _ (write-u16! ks-hdr 0 group)
+        _ (write-u16! ks-hdr 2 (b/blength key-exchange))
+        ks-bytes (b/bconcat [ks-hdr key-exchange])
+        exts (encode-vec16 (b/bconcat [(encode-ext EXT-SUPPORTED-VERSIONS sv-bytes)
+                                       (encode-ext EXT-KEY-SHARE ks-bytes)]))
+        fixed (b/bytes-from-seq [0xFE 0xFD])
+        tail (b/bytes-from-seq [0x00 0x13 0x01 0x00])]
+    (b/bconcat [fixed random tail exts])))
+
+(defn parse-server-hello-body
+  "Parses a DTLS ServerHello body, returning `{:ok? true :legacy-version :random :version :group :key-exchange}`."
+  [body]
+  (let [n (b/blength body)]
+    (if (< n 38)
+      (fail-diagnose :malformed-server-hello {:length n})
+      (let [legacy-v (read-u16 body 0)
+            random (b/bslice body 2 34)
+            sid-len (b/bget-u8 body 34)
+            pos1 (+ 35 sid-len 3) ;; cipher_suite(2) + compression(1)
+            exts (if (<= (+ pos1 2) n)
+                   (let [ext-len (read-u16 body pos1)]
+                     (parse-extensions body (+ pos1 2) (min n (+ pos1 2 ext-len))))
+                   {})
+            sv-raw (get exts EXT-SUPPORTED-VERSIONS)
+            version (if (and sv-raw (>= (b/blength sv-raw) 2))
+                      (read-u16 sv-raw 0)
+                      legacy-v)
+            ks-raw (get exts EXT-KEY-SHARE)
+            ks-group (when (and ks-raw (>= (b/blength ks-raw) 4)) (read-u16 ks-raw 0))
+            ks-len (when (and ks-raw (>= (b/blength ks-raw) 4)) (read-u16 ks-raw 2))
+            ks-bytes (when (and ks-len (<= (+ 4 ks-len) (b/blength ks-raw)))
+                       (b/bslice ks-raw 4 (+ 4 ks-len)))]
+        {:ok? true
+         :legacy-version legacy-v
+         :random random
+         :version version
+         :group ks-group
+         :key-exchange ks-bytes}))))
+
+(defn- encode-certificate-body
+  [cert-der]
+  (let [clen (b/blength cert-der)
+        entry (b/alloc-bytes (+ 3 clen 2))]
+    (write-u24! entry 0 clen)
+    (b/bcopy! cert-der 0 entry 3 clen)
+    (write-u16! entry (+ 3 clen) 0)
+    (let [out (b/alloc-bytes (+ 1 3 (b/blength entry)))]
+      (b/bset-u8! out 0 0) ;; certificate_request_context = ""
+      (write-u24! out 1 (b/blength entry))
+      (b/bcopy! entry 0 out 4 (b/blength entry))
+      out)))
+
+(defn- parse-certificate-body
+  [body]
+  (let [n (b/blength body)]
+    (when (>= n 7)
+      (let [ctx-len (b/bget-u8 body 0)
+            pos1 (+ 1 ctx-len)]
+        (when (<= (+ pos1 6) n)
+          (let [cert-len (read-u24 body (+ pos1 3))]
+            (when (<= (+ pos1 6 cert-len) n)
+              (b/bslice body (+ pos1 6) (+ pos1 6 cert-len)))))))))
+
+(defn- encode-cert-verify-body
+  [scheme sig-bytes]
+  (let [slen (b/blength sig-bytes)
+        out (b/alloc-bytes (+ 4 slen))]
+    (write-u16! out 0 scheme)
+    (write-u16! out 2 slen)
+    (b/bcopy! sig-bytes 0 out 4 slen)
+    out))
+
+(defn- parse-cert-verify-body
+  [body]
+  (let [n (b/blength body)]
+    (when (>= n 4)
+      (let [scheme (read-u16 body 0)
+            slen (read-u16 body 2)]
+        (when (= n (+ 4 slen))
+          {:scheme scheme :sig (b/bslice body 4 n)})))))
+
+(defn- random-bytes
+  [n]
+  #?(:clj
+     (let [out (byte-array (int n))]
+       (.nextBytes (java.security.SecureRandom.) out)
+       out)
+     :cljs
+     (js/Uint8Array. (.randomBytes node-crypto n))))
+
+(defn- emit-plaintext-hs-packets
+  [state msg-type body]
+  (let [mseq (:tx-hs-seq state)
+        frags (fragment-handshake-msg msg-type mseq body DEFAULT-MAX-DATAGRAM-BYTES)]
+    (loop [fs frags
+           ep0-seq (:tx-ep0-seq state)
+           pkts []]
+      (if (empty? fs)
+        [(assoc state :tx-hs-seq (inc mseq) :tx-ep0-seq ep0-seq) pkts]
+        (recur (rest fs)
+               (inc ep0-seq)
+               (conj pkts (wrap-plaintext-record CONTENT-TYPE-HANDSHAKE 0 ep0-seq (first fs))))))))
+
+(defn- emit-encrypted-hs-packets
+  [state msg-type body]
+  (let [mseq (:tx-hs-seq state)
+        frags (fragment-handshake-msg msg-type mseq body DEFAULT-MAX-DATAGRAM-BYTES)
+        tx-keys (:tx-hs-keys state)]
+    (loop [fs frags
+           ep2-seq (:tx-ep2-seq state)
+           pkts []]
+      (if (empty? fs)
+        [(assoc state :tx-hs-seq (inc mseq) :tx-ep2-seq ep2-seq) pkts]
+        (recur (rest fs)
+               (inc ep2-seq)
+               (conj pkts (encode-unified-record {:epoch 2
+                                                  :seq-num ep2-seq
+                                                  :key (:key tx-keys)
+                                                  :iv (:iv tx-keys)
+                                                  :sn-key (:sn-key tx-keys)
+                                                  :content-type CONTENT-TYPE-HANDSHAKE
+                                                  :plaintext (first fs)})))))))
+
+(defn init-dtls13-state
+  "Initializes pure RFC 9147 DTLS 1.3 handshake + record state for client or server."
+  [{:keys [cert-der priv-key client-mode kem-provider supported-groups]}]
+  (let [prov (or kem-provider (default-kem-provider))
+        default-groups (if prov
+                         [GROUP-X25519MLKEM768 GROUP-X25519]
+                         [GROUP-X25519])
+        eff-groups (vec (or supported-groups default-groups))]
+    {:phase :init
+     :client-mode (boolean client-mode)
+     :cert-der cert-der
+     :priv-key priv-key
+     :kem-provider prov
+     :supported-versions [DTLS-VERSION-1-3 DTLS-VERSION-1-2]
+     :supported-groups eff-groups
+     :negotiated-version nil
+     :negotiated-group nil
+     :peer-cert-der nil
+     :transcript []
+     :tx-hs-seq 0
+     :tx-ep0-seq 0
+     :tx-ep2-seq 0
+     :tx-ep3-seq 0
+     :rx-ep2-next-seq 0
+     :rx-ep3-next-seq 0
+     :reassembler-ep0 (init-frag-reassembler)
+     :reassembler-ep2 (init-frag-reassembler)
+     :hrr-count 0
+     :diagnostics []}))
+
+(defn- append-transcript
+  [state msg-type body]
+  (update state :transcript conj (encode-hs-for-transcript msg-type body)))
+
+(defn- transcript-hash
+  [state]
+  (b/sha256-bytes (b/bconcat (:transcript state))))
+
+(defn start-client-handshake
+  "Pure transition: generates ephemeral X25519 (+ ML-KEM-768 if configured) keypairs,
+   builds RFC 9147 ClientHello, and returns `[new-state packets]`."
+  [state]
+  (let [x-kp (x25519-keypair)
+        prov (:kem-provider state)
+        offer-pqc? (and prov (some #(= % GROUP-X25519MLKEM768) (:supported-groups state)))
+        kem-kp (when offer-pqc? (mlkem768-keypair prov))
+        shares (cond-> []
+                 kem-kp (conj {:group GROUP-X25519MLKEM768
+                               :key-exchange (encode-x25519mlkem768-client-share (:ek kem-kp) (:pub x-kp))})
+                 true (conj {:group GROUP-X25519
+                             :key-exchange (:pub x-kp)}))
+        ch-body (encode-client-hello-body {:random (random-bytes 32)
+                                           :versions (:supported-versions state)
+                                           :groups (:supported-groups state)
+                                           :key-shares shares})
+        s1 (-> state
+               (assoc :phase :wait-server-hello
+                      :x25519-kp x-kp
+                      :mlkem-kp kem-kp)
+               (append-transcript HS-CLIENT-HELLO ch-body))]
+    (emit-plaintext-hs-packets s1 HS-CLIENT-HELLO ch-body)))
+
+(defn- process-server-client-hello
+  [state ch-body]
+  (let [parsed (parse-client-hello-body ch-body)]
+    (if-not (:ok? parsed)
+      [(update state :diagnostics conj (:diagnose parsed)) []]
+      (if-not (some #(= % DTLS-VERSION-1-3) (:versions parsed))
+        [(assoc state :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) []]
+        (let [neg (negotiate-dtls-params (:versions parsed) (:groups parsed)
+                                         (:supported-versions state) (:supported-groups state))]
+          (cond
+            (not (:ok? neg))
+            [(update state :diagnostics conj (:diagnose neg)) []]
+
+            (not= DTLS-VERSION-1-3 (:version neg))
+            [(assoc state :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) []]
+
+            :else
+            (let [grp (:group neg)
+                  peer-share (get (:key-shares parsed) grp)
+                  x-kp (x25519-keypair)
+                  kex-res (if (= grp GROUP-X25519MLKEM768)
+                            (let [dec-s (decode-x25519mlkem768-client-share peer-share)]
+                              (if-not (:ok? dec-s)
+                                dec-s
+                                (let [enc (mlkem768-encapsulate (:kem-provider state) (:mlkem768-ek dec-s))
+                                      x-ss (x25519-dh (:priv x-kp) (:x25519-pub dec-s))
+                                      comb (combine-x25519mlkem768-secrets (:ss enc) x-ss)]
+                                  (if-not (:ok? comb)
+                                    comb
+                                    {:ok? true
+                                     :shared-secret (:ikm comb)
+                                     :server-share (encode-x25519mlkem768-server-share (:ct enc) (:pub x-kp))}))))
+                            (let [x-ss (x25519-dh (:priv x-kp) peer-share)]
+                              (if (or (nil? x-ss) (all-zero-bytes? x-ss))
+                                (fail-diagnose :degenerate-x25519-secret)
+                                {:ok? true :shared-secret x-ss :server-share (:pub x-kp)})))]
+              (if-not (:ok? kex-res)
+                [(update state :diagnostics conj (:diagnose kex-res)) []]
+                (let [sh-body (encode-server-hello-body {:random (random-bytes 32)
+                                                         :group grp
+                                                         :key-exchange (:server-share kex-res)})
+                      s1 (-> state
+                             (assoc :negotiated-version DTLS-VERSION-1-3
+                                    :negotiated-group grp)
+                             (append-transcript HS-CLIENT-HELLO ch-body)
+                             (append-transcript HS-SERVER-HELLO sh-body))
+                      th-sh (transcript-hash s1)
+                      sched (derive-handshake-schedule (:shared-secret kex-res) th-sh)
+                      s-hs-keys (derive-traffic-keys (:server-hs-traffic-secret sched))
+                      c-hs-keys (derive-traffic-keys (:client-hs-traffic-secret sched))
+                      s2 (assoc s1
+                                :schedule sched
+                                :tx-hs-keys s-hs-keys
+                                :rx-hs-keys c-hs-keys)
+                      [s3 pkts-sh] (emit-plaintext-hs-packets s2 HS-SERVER-HELLO sh-body)
+                      ee-body (b/bytes-from-seq [0x00 0x00])
+                      s4 (append-transcript s3 HS-ENCRYPTED-EXTENSIONS ee-body)
+                      [s5 pkts-ee] (emit-encrypted-hs-packets s4 HS-ENCRYPTED-EXTENSIONS ee-body)
+                      cert-body (encode-certificate-body (:cert-der s5))
+                      s6 (append-transcript s5 HS-CERTIFICATE cert-body)
+                      [s7 pkts-cert] (emit-encrypted-hs-packets s6 HS-CERTIFICATE cert-body)
+                      cv-sig (sign-certificate-verify (:priv-key s7) true (transcript-hash s7))
+                      cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
+                      s8 (append-transcript s7 HS-CERTIFICATE-VERIFY cv-body)
+                      [s9 pkts-cv] (emit-encrypted-hs-packets s8 HS-CERTIFICATE-VERIFY cv-body)
+                      fin-body (compute-finished-verify-data (:server-hs-traffic-secret sched) (transcript-hash s9))
+                      s10 (append-transcript s9 HS-FINISHED fin-body)
+                      [s11 pkts-fin] (emit-encrypted-hs-packets s10 HS-FINISHED fin-body)
+                      app-secrets (derive-app-traffic-secrets (:master-secret sched) (transcript-hash s11))
+                      s12 (assoc s11
+                                 :phase :wait-client-finished
+                                 :tx-app-keys (derive-traffic-keys (:server-app-secret app-secrets))
+                                 :rx-app-keys (derive-traffic-keys (:client-app-secret app-secrets)))]
+                  [s12 (vec (concat pkts-sh pkts-ee pkts-cert pkts-cv pkts-fin))])))))))))
+
+(defn- process-client-server-hello
+  [state sh-body]
+  (let [parsed (parse-server-hello-body sh-body)]
+    (if-not (:ok? parsed)
+      [(update state :diagnostics conj (:diagnose parsed)) []]
+      (let [dg (check-downgrade-sentinel (:random parsed) (:version parsed))]
+        (if-not (:ok? dg)
+          [(assoc (update state :diagnostics conj (:diagnose dg)) :phase :failed) []]
+          (if (not= DTLS-VERSION-1-3 (:version parsed))
+            [(assoc state :phase :fallback-dtls12 :negotiated-version (:version parsed)) []]
+            (let [grp (:group parsed)
+                  peer-share (:key-exchange parsed)
+                  x-kp (:x25519-kp state)
+                  kex-res (if (= grp GROUP-X25519MLKEM768)
+                            (let [dec-s (decode-x25519mlkem768-server-share peer-share)]
+                              (if-not (:ok? dec-s)
+                                dec-s
+                                (let [dec-k (mlkem768-decapsulate (:kem-provider state)
+                                                                  (get-in state [:mlkem-kp :dk])
+                                                                  (:mlkem768-ct dec-s))
+                                      x-ss (x25519-dh (:priv x-kp) (:x25519-pub dec-s))
+                                      comb (combine-x25519mlkem768-secrets (:ss dec-k) x-ss)]
+                                  (if-not (:ok? comb)
+                                    comb
+                                    {:ok? true :shared-secret (:ikm comb)}))))
+                            (let [x-ss (x25519-dh (:priv x-kp) peer-share)]
+                              (if (or (nil? x-ss) (all-zero-bytes? x-ss))
+                                (fail-diagnose :degenerate-x25519-secret)
+                                {:ok? true :shared-secret x-ss})))]
+              (if-not (:ok? kex-res)
+                [(assoc (update state :diagnostics conj (:diagnose kex-res)) :phase :failed) []]
+                (let [s1 (-> state
+                             (assoc :negotiated-version DTLS-VERSION-1-3
+                                    :negotiated-group grp)
+                             (append-transcript HS-SERVER-HELLO sh-body))
+                      sched (derive-handshake-schedule (:shared-secret kex-res) (transcript-hash s1))]
+                  [(assoc s1
+                          :phase :wait-server-flight
+                          :schedule sched
+                          :tx-hs-keys (derive-traffic-keys (:client-hs-traffic-secret sched))
+                          :rx-hs-keys (derive-traffic-keys (:server-hs-traffic-secret sched)))
+                   []])))))))))
+
+(defn- process-encrypted-hs-msg
+  [state {:keys [msg-type body]}]
+  (let [client? (:client-mode state)]
+    (cond
+      (= msg-type HS-ENCRYPTED-EXTENSIONS)
+      [(append-transcript state HS-ENCRYPTED-EXTENSIONS body) []]
+
+      (= msg-type HS-CERTIFICATE)
+      (if-let [peer-der (parse-certificate-body body)]
+        [(-> state
+             (assoc :peer-cert-der peer-der)
+             (append-transcript HS-CERTIFICATE body))
+         []]
+        [(assoc (update state :diagnostics conj {:effect :diagnose :reason :malformed-certificate}) :phase :failed) []])
+
+      (= msg-type HS-CERTIFICATE-VERIFY)
+      (let [cv (parse-cert-verify-body body)
+            ok? (and cv (:peer-cert-der state)
+                     (verify-certificate-verify (:peer-cert-der state) client? (transcript-hash state) (:scheme cv) (:sig cv)))]
+        (if ok?
+          [(append-transcript state HS-CERTIFICATE-VERIFY body) []]
+          [(assoc (update state :diagnostics conj {:effect :diagnose :reason :invalid-certificate-verify}) :phase :failed) []]))
+
+      (= msg-type HS-FINISHED)
+      (let [expected-secret (if client?
+                              (get-in state [:schedule :server-hs-traffic-secret])
+                              (get-in state [:schedule :client-hs-traffic-secret]))
+            expected-fin (compute-finished-verify-data expected-secret (transcript-hash state))]
+        (if-not (constant-time-bytes= body expected-fin)
+          [(assoc (update state :diagnostics conj {:effect :diagnose :reason :invalid-finished}) :phase :failed) []]
+          (let [s1 (append-transcript state HS-FINISHED body)]
+            (if client?
+              (let [app-secrets (derive-app-traffic-secrets (get-in s1 [:schedule :master-secret]) (transcript-hash s1))
+                    cert-body (encode-certificate-body (:cert-der s1))
+                    s2 (append-transcript s1 HS-CERTIFICATE cert-body)
+                    [s3 pkts-cert] (emit-encrypted-hs-packets s2 HS-CERTIFICATE cert-body)
+                    cv-sig (sign-certificate-verify (:priv-key s3) false (transcript-hash s3))
+                    cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
+                    s4 (append-transcript s3 HS-CERTIFICATE-VERIFY cv-body)
+                    [s5 pkts-cv] (emit-encrypted-hs-packets s4 HS-CERTIFICATE-VERIFY cv-body)
+                    c-fin-body (compute-finished-verify-data (get-in s5 [:schedule :client-hs-traffic-secret]) (transcript-hash s5))
+                    s6 (append-transcript s5 HS-FINISHED c-fin-body)
+                    [s7 pkts-fin] (emit-encrypted-hs-packets s6 HS-FINISHED c-fin-body)
+                    s8 (assoc s7
+                              :phase :finished
+                              :tx-app-keys (derive-traffic-keys (:client-app-secret app-secrets))
+                              :rx-app-keys (derive-traffic-keys (:server-app-secret app-secrets)))]
+                [s8 (vec (concat pkts-cert pkts-cv pkts-fin))])
+              ;; Server received valid Client Finished -> emit epoch-2 ACK & finish!
+              (let [ack-rec (encode-unified-record {:epoch 2
+                                                    :seq-num (:tx-ep2-seq s1)
+                                                    :key (get-in s1 [:tx-hs-keys :key])
+                                                    :iv (get-in s1 [:tx-hs-keys :iv])
+                                                    :sn-key (get-in s1 [:tx-hs-keys :sn-key])
+                                                    :content-type CONTENT-TYPE-ACK
+                                                    :plaintext (encode-ack-record [{:epoch 2 :seq (dec (:rx-ep2-next-seq s1))}])})]
+                [(assoc s1 :phase :finished :tx-ep2-seq (inc (:tx-ep2-seq s1))) [ack-rec]])))))
+
+      :else [state []])))
+
+(defn step-dtls13
+  "Pure RFC 9147 DTLS 1.3 state machine step: ingests a single incoming UDP datagram
+   (plaintext epoch-0 record or unified epoch-2/3 record) and returns `[new-state out-packets app-data]`."
+  [state in-bytes]
+  (let [n (b/blength in-bytes)]
+    (cond
+      (= :failed (:phase state))
+      [state [] b/empty-bytes]
+
+      (zero? n)
+      (if (and (:client-mode state) (= :init (:phase state)))
+        (let [[s' pkts] (start-client-handshake state)]
+          [s' pkts b/empty-bytes])
+        [state [] b/empty-bytes])
+
+      ;; Unified Header DTLS 1.3 ciphertext record (001C S L E E)
+      (= 0x20 (bit-and (b/bget-u8 in-bytes 0) 0xE0))
+      (let [ep-low (bit-and (b/bget-u8 in-bytes 0) 0x03)]
+        (cond
+          (and (= ep-low 2) (:rx-hs-keys state))
+          (let [dec-r (decode-unified-record in-bytes (assoc (:rx-hs-keys state)
+                                                             :epoch 2
+                                                             :next-rx-seq (:rx-ep2-next-seq state)))]
+            (if-not (:ok? dec-r)
+              [(update state :diagnostics conj (:diagnose dec-r)) [] b/empty-bytes]
+              (let [s1 (assoc state :rx-ep2-next-seq (inc (max (:rx-ep2-next-seq state) (:seq-num dec-r))))]
+                (if (= CONTENT-TYPE-HANDSHAKE (:content-type dec-r))
+                  (let [ing (ingest-handshake-fragment (:reassembler-ep2 s1) (:plaintext dec-r))]
+                    (if-not (:ok? ing)
+                      [(update s1 :diagnostics conj (:diagnose ing)) [] b/empty-bytes]
+                      (let [s2 (assoc s1 :reassembler-ep2 (:reassembler ing))]
+                        (reduce (fn [[st pkts app] msg]
+                                  (let [[st' p'] (process-encrypted-hs-msg st msg)]
+                                    [st' (into pkts p') app]))
+                                [s2 [] b/empty-bytes]
+                                (:completed ing)))))
+                  [s1 [] b/empty-bytes]))))
+
+          (and (= ep-low 3) (:rx-app-keys state))
+          (let [dec-r (decode-unified-record in-bytes (assoc (:rx-app-keys state)
+                                                             :epoch 3
+                                                             :next-rx-seq (:rx-ep3-next-seq state)))]
+            (if-not (:ok? dec-r)
+              [(update state :diagnostics conj (:diagnose dec-r)) [] b/empty-bytes]
+              (let [s1 (assoc state :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r))))]
+                [s1 [] (if (= CONTENT-TYPE-APP-DATA (:content-type dec-r))
+                         (:plaintext dec-r)
+                         b/empty-bytes)])))
+
+          :else
+          [state [] b/empty-bytes]))
+
+      ;; Plaintext epoch-0 DTLS record (ContentType 22 = Handshake)
+      (and (>= n 13) (= CONTENT-TYPE-HANDSHAKE (b/bget-u8 in-bytes 0)))
+      (let [flen (read-u16 in-bytes 11)]
+        (if (not= n (+ 13 flen))
+          [(update state :diagnostics conj {:effect :diagnose :reason :dtls13-record-length-mismatch}) [] b/empty-bytes]
+          (let [frag (b/bslice in-bytes 13 n)
+                ing (ingest-handshake-fragment (:reassembler-ep0 state) frag)]
+            (if-not (:ok? ing)
+              [(update state :diagnostics conj (:diagnose ing)) [] b/empty-bytes]
+              (let [s1 (assoc state :reassembler-ep0 (:reassembler ing))]
+                (reduce (fn [[st pkts app] {:keys [msg-type body]}]
+                          (cond
+                            (and (not (:client-mode st)) (= msg-type HS-CLIENT-HELLO))
+                            (let [[st' p'] (process-server-client-hello st body)]
+                              [st' (into pkts p') app])
+
+                            (and (:client-mode st) (= msg-type HS-SERVER-HELLO))
+                            (let [[st' p'] (process-client-server-hello st body)]
+                              [st' (into pkts p') app])
+
+                            :else [st pkts app]))
+                        [s1 [] b/empty-bytes]
+                        (:completed ing)))))))
+
+      :else
+      [state [] b/empty-bytes])))
+
+(defn wrap-dtls13-app-data
+  "Pure epoch-3 application data encryption returning `[new-state {:status :ok :bytes ...}]`."
+  [state plain-bytes]
+  (if (and (= :finished (:phase state)) (:tx-app-keys state))
+    (let [rec (encode-unified-record {:epoch 3
+                                      :seq-num (:tx-ep3-seq state)
+                                      :key (get-in state [:tx-app-keys :key])
+                                      :iv (get-in state [:tx-app-keys :iv])
+                                      :sn-key (get-in state [:tx-app-keys :sn-key])
+                                      :content-type CONTENT-TYPE-APP-DATA
+                                      :plaintext plain-bytes})]
+      [(update state :tx-ep3-seq inc) {:status :ok :bytes rec}])
+    [state {:status :not-ready :bytes nil}]))
+
+(defn unwrap-dtls13-app-data
+  "Pure epoch-3 application data decryption returning `[new-state {:status :ok/:error :bytes ...}]`."
+  [state net-bytes]
+  (if (and (= :finished (:phase state)) (:rx-app-keys state))
+    (let [dec-r (decode-unified-record net-bytes (assoc (:rx-app-keys state)
+                                                        :epoch 3
+                                                        :next-rx-seq (:rx-ep3-next-seq state)))]
+      (if (:ok? dec-r)
+        [(assoc state :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r))))
+         {:status :ok :bytes (:plaintext dec-r)}]
+        [(update state :diagnostics conj (:diagnose dec-r))
+         {:status :error :error (:error dec-r) :bytes nil}]))
+    [state {:status :not-ready :bytes nil}]))

@@ -2,7 +2,8 @@
   "Cross-platform DTLS 1.2 engine abstraction (`IDtlsEngine`), JVM `SSLEngine` implementation,
    and pure Node.js (`node:crypto`) DTLS 1.2 record + handshake implementation."
   (:require [clojure.string :as str]
-            [datachannel.buffer :as b])
+            [datachannel.buffer :as b]
+            [datachannel.dtls13 :as dtls13])
   #?(:clj
      (:import [java.io ByteArrayOutputStream]
               [java.nio ByteBuffer]
@@ -1438,6 +1439,13 @@
         :fingerprint fp})))
 
 #?(:clj
+   (def ^:private ssl-context-credentials
+     "Weak map associating JVM SSLContext instances with their raw DER cert & private key
+      for pure `.cljc` RFC 9147 DTLS 1.3 engine creation while keeping `create-ssl-context`
+      return type unchanged (`javax.net.ssl.SSLContext`)."
+     (java.util.Collections/synchronizedMap (java.util.WeakHashMap.))))
+
+#?(:clj
    (defn create-ssl-context
      "Initializes an `SSLContext` from the provided certificate and key with a dynamic password. Disables deep X509 chain trust managers since WebRTC uses peer fingerprint verification over SDP."
      [cert key]
@@ -1455,6 +1463,8 @@
                   (checkServerTrusted [_ _chain _auth-type])
                   (getAcceptedIssuers [_] (make-array X509Certificate 0)))]
          (.init ctx (.getKeyManagers kmf) (into-array [tm]) nil))
+       (.put ssl-context-credentials ctx {:cert-der (.getEncoded ^X509Certificate cert)
+                                          :priv-key key})
        ctx))
    :cljs
    (defn create-ssl-context
@@ -1463,23 +1473,157 @@
      {:cert-der (coerce-cert-der-buf cert)
       :priv-key (coerce-private-key-obj key)}))
 
+(defprotocol IDtlsNegotiationInfo
+  "Optional protocol exposing negotiated DTLS version and NamedGroup diagnostics."
+  (-negotiated-version [engine])
+  (-negotiated-group [engine]))
+
+(defn negotiated-version
+  "Returns negotiated DTLS protocol version string (`\"1.3\"` or `\"1.2\"`) for `engine`."
+  [engine]
+  (if (satisfies? IDtlsNegotiationInfo engine)
+    (-negotiated-version engine)
+    "1.2"))
+
+(defn negotiated-group
+  "Returns negotiated key exchange group name (`\"X25519MLKEM768\"`, `\"x25519\"`, `\"secp256r1\"`) for `engine`."
+  [engine]
+  (if (satisfies? IDtlsNegotiationInfo engine)
+    (-negotiated-group engine)
+    "x25519"))
+
+(declare create-engine)
+
+(defn create-dtls13-engine
+  "Instantiates a cross-platform RFC 9147 DTLS 1.3 + X25519MLKEM768 (0x11EC) `IDtlsEngine`
+   with optional `:dtls-version :auto` DTLS 1.2 fallback (buffering initial `ClientHello`
+   datagrams for clean byte-0 replay into the DTLS 1.2 fallback engine)."
+  [context client-mode opts]
+  (let [creds #?(:clj (.get ssl-context-credentials context)
+                 :cljs context)
+        auto-fallback? (= :auto (:dtls-version opts))
+        st-atom (atom {:mode :dtls13
+                       :state (dtls13/init-dtls13-state
+                               {:cert-der (:cert-der creds)
+                                :priv-key (:priv-key creds)
+                                :client-mode client-mode
+                                :kem-provider (:kem-provider opts)
+                                :supported-groups (:supported-groups opts)})
+                       :buffered-ch []
+                       :fallback-engine nil})]
+    (reify
+      IDtlsNegotiationInfo
+      (-negotiated-version [_]
+        (let [{:keys [mode state]} @st-atom]
+          (if (= mode :dtls12-fallback)
+            "1.2"
+            (if (= dtls13/DTLS-VERSION-1-3 (:negotiated-version state))
+              "1.3"
+              "1.2"))))
+      (-negotiated-group [_]
+        (let [{:keys [mode state]} @st-atom]
+          (if (= mode :dtls12-fallback)
+            "x25519"
+            (when-let [g (:negotiated-group state)]
+              (dtls13/group-id->name g)))))
+
+      IDtlsEngine
+      (begin-handshake! [_]
+        nil)
+      (handshake-finished? [_]
+        (let [{:keys [mode state fallback-engine]} @st-atom]
+          (if (= mode :dtls12-fallback)
+            (boolean (when fallback-engine (handshake-finished? fallback-engine)))
+            (= :finished (:phase state)))))
+      (handshake-step [_ in-bytes]
+        (let [cur @st-atom]
+          (if (= :dtls12-fallback (:mode cur))
+            (handshake-step (:fallback-engine cur) in-bytes)
+            (let [buf-ch (if (and auto-fallback?
+                                  (not client-mode)
+                                  (= :init (:phase (:state cur)))
+                                  (pos? (b/blength in-bytes))
+                                  (< (count (:buffered-ch cur)) dtls13/MAX-FRAG-CACHE-ENTRIES))
+                           (conj (:buffered-ch cur) in-bytes)
+                           (:buffered-ch cur))
+                  [s' pkts app-data] (dtls13/step-dtls13 (:state cur) in-bytes)]
+              (if (and auto-fallback? (= :fallback-dtls12 (:phase s')))
+                (let [fb (create-engine context client-mode)]
+                  (begin-handshake! fb)
+                  (reset! st-atom {:mode :dtls12-fallback
+                                   :state s'
+                                   :buffered-ch []
+                                   :fallback-engine fb})
+                  ;; Replay all buffered initial ClientHello datagrams from byte 0
+                  (reduce (fn [acc pkt]
+                            (let [r (handshake-step fb pkt)]
+                              {:status (:status r)
+                               :finished? (:finished? r)
+                               :packets (into (:packets acc) (:packets r))
+                               :app-data (if (pos? (b/blength (:app-data r))) (:app-data r) (:app-data acc))}))
+                          {:status :need-unwrap :finished? false :packets [] :app-data b/empty-bytes}
+                          buf-ch))
+                (do
+                  (swap! st-atom assoc :state s' :buffered-ch buf-ch)
+                  {:status (cond
+                             (= :finished (:phase s')) :finished
+                             (= :failed (:phase s')) :closed
+                             (seq pkts) :need-wrap
+                             :else :need-unwrap)
+                   :finished? (= :finished (:phase s'))
+                   :packets pkts
+                   :app-data app-data}))))))
+      (wrap-app-data [_ plain-bytes]
+        (let [cur @st-atom]
+          (if (= :dtls12-fallback (:mode cur))
+            (wrap-app-data (:fallback-engine cur) plain-bytes)
+            (let [[s' res] (dtls13/wrap-dtls13-app-data (:state cur) plain-bytes)]
+              (swap! st-atom assoc :state s')
+              res))))
+      (unwrap-packet [_ net-bytes]
+        (let [cur @st-atom]
+          (if (= :dtls12-fallback (:mode cur))
+            (unwrap-packet (:fallback-engine cur) net-bytes)
+            (let [[s' res] (dtls13/unwrap-dtls13-app-data (:state cur) net-bytes)]
+              (swap! st-atom assoc :state s')
+              res))))
+      (peer-fingerprint [_]
+        (let [cur @st-atom]
+          (if (= :dtls12-fallback (:mode cur))
+            (when-let [fb (:fallback-engine cur)] (peer-fingerprint fb))
+            (when-let [der (:peer-cert-der (:state cur))]
+              (format-sha256-fingerprint der)))))
+      (handle-timeout [this _now-ms]
+        (handshake-step this b/empty-bytes)))))
+
 #?(:clj
    (defn create-engine
-     "Instantiates a new `SSLEngine` bounded by the context, defining client vs server mode behavior and explicitly requiring mutual authentication for DTLS SRTP."
-     [^SSLContext context client-mode]
-     (let [engine (.createSSLEngine context)]
-       (.setUseClientMode engine client-mode)
-       (let [params (.getSSLParameters engine)]
-         (.setNeedClientAuth params true)
-         (.setMaximumPacketSize params DEFAULT-PACKET-SIZE)
-         (.setSSLParameters engine params)
-         engine)))
+     "Instantiates a new DTLS engine bounded by `context`.
+      2-arity defaults to JVM `SSLEngine` DTLS 1.2 for backward compatibility;
+      3-arity accepts `{:dtls-version :dtls-1.3 | :auto | :dtls-1.2 :supported-groups [...] :kem-provider ...}`."
+     ([^SSLContext context client-mode]
+      (let [engine (.createSSLEngine context)]
+        (.setUseClientMode engine client-mode)
+        (let [params (.getSSLParameters engine)]
+          (.setNeedClientAuth params true)
+          (.setMaximumPacketSize params DEFAULT-PACKET-SIZE)
+          (.setSSLParameters engine params)
+          engine)))
+     ([context client-mode opts]
+      (if (contains? #{:dtls-1.3 :auto} (:dtls-version opts))
+        (create-dtls13-engine context client-mode opts)
+        (create-engine context client-mode))))
    :cljs
    (defn create-engine
-     "Instantiates a pure Node.js (`node:crypto`) DTLS 1.2 `IDtlsEngine` from `context` and `client-mode`."
-     [context client-mode]
-     (when (and (:cert-der context) (:priv-key context))
-       (create-node-dtls-engine (:cert-der context) (:priv-key context) client-mode))))
+     "Instantiates a pure Node.js (`node:crypto`) DTLS 1.2 or RFC 9147 DTLS 1.3 `IDtlsEngine`
+      from `context` and `client-mode`."
+     ([context client-mode]
+      (when (and (:cert-der context) (:priv-key context))
+        (create-node-dtls-engine (:cert-der context) (:priv-key context) client-mode)))
+     ([context client-mode opts]
+      (if (contains? #{:dtls-1.3 :auto} (:dtls-version opts))
+        (create-dtls13-engine context client-mode opts)
+        (create-engine context client-mode)))))
 
 #?(:clj
    (defn- make-buffer []
