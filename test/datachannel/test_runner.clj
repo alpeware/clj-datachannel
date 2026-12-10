@@ -5,6 +5,7 @@
             [datachannel.determinism-test]
             [datachannel.dtls-test]
             [datachannel.dtls13-test]
+            [datachannel.dtls13-engine-test]
             [datachannel.enforce-dtls-test]
             [datachannel.fuzz-test]
             [datachannel.handshake-test]
@@ -89,6 +90,7 @@
     'datachannel.sctp-send-many-fragmented-messages-with-limited-rtx-test
     'datachannel.dtls-test
     'datachannel.dtls13-test
+    'datachannel.dtls13-engine-test
     'datachannel.handshake-test
     'datachannel.rehandshake-test
     'datachannel.reaper-keepalive-test
