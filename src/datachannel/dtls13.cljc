@@ -140,8 +140,8 @@
   (loop [i 7
          rem-v (long v)]
     (when (>= i 0)
-      (b/bset-u8! bs (+ idx i) (bit-and rem-v 0xFF))
-      (recur (dec i) (unsigned-bit-shift-right rem-v 8))))
+      (b/bset-u8! bs (+ idx i) (int (mod rem-v 256)))
+      (recur (dec i) (quot rem-v 256))))
   bs)
 
 ;; =============================================================================
@@ -283,18 +283,19 @@
              (js/Uint8Array. (js/Buffer.concat #js [(.update decipher ct) (.final decipher)]))))
         (catch #?(:clj Throwable :cljs :default) _ nil)))))
 
-(defn- build-record-nonce
-  "RFC 8446 §5.3 / RFC 9147 §4.2: XORs 12-byte IV with 64-bit `(epoch << 48 | seq-num)` in last 8 bytes."
-  [iv12 epoch seq-num]
+(defn build-record-nonce
+  "RFC 9147 §4.2 / RFC 8446 §5.3: Each DTLS 1.3 epoch has its own traffic key + IV, so the
+   per-record AEAD nonce is `iv12 XOR (16 zero bits || 48-bit seq_num)` in the trailing 8 bytes."
+  [iv12 seq-num]
   (let [nonce (b/bslice iv12 0 12)
         seq-buf (b/alloc-bytes 8)]
-    (write-u16! seq-buf 0 (bit-and (long epoch) 0xFFFF))
-    ;; 48-bit sequence number in bytes 2..7
+    ;; Leading 2 bytes of seq-buf stay 0x0000; 48-bit sequence number in bytes 2..7
+    ;; Use quot/mod (safe up to 2^53 in JS, avoiding 32-bit JS bitwise shift truncation!)
     (loop [i 5
            rem-s (long seq-num)]
       (when (>= i 0)
-        (b/bset-u8! seq-buf (+ 2 i) (bit-and rem-s 0xFF))
-        (recur (dec i) (unsigned-bit-shift-right rem-s 8))))
+        (b/bset-u8! seq-buf (+ 2 i) (int (mod rem-s 256)))
+        (recur (dec i) (quot rem-s 256))))
     (dotimes [i 8]
       (b/bset-u8! nonce (+ 4 i) (bit-xor (b/bget-u8 nonce (+ 4 i)) (b/bget-u8 seq-buf i))))
     nonce))
@@ -325,7 +326,7 @@
         _ (b/bset-u8! aad-hdr 0 hdr-byte)
         _ (write-u16! aad-hdr 1 (bit-and (long seq-num) 0xFFFF))
         _ (write-u16! aad-hdr 3 ct-len)
-        nonce (build-record-nonce iv epoch seq-num)
+        nonce (build-record-nonce iv seq-num)
         ct (aes-128-gcm-encrypt key nonce aad-hdr inner)
         mask (compute-sn-mask sn-key ct)
         masked-seq (bit-xor (bit-and (long seq-num) 0xFFFF) mask)
@@ -333,10 +334,25 @@
     (write-u16! wire-hdr 1 masked-seq)
     (b/bconcat [wire-hdr ct])))
 
+(defn reconstruct-seq-num
+  "RFC 9147 §4.2.2 reconstructs the full 48-bit sequence number from the 16-bit wire
+   `wire-seq16` and the receiver's expected `next-rx-seq` (default 0) by choosing the
+   valid 48-bit value congruent to `wire-seq16 (mod 65536)` numerically closest to `next-rx-seq`."
+  [wire-seq16 next-rx-seq]
+  (let [w16 (bit-and (long wire-seq16) 0xFFFF)
+        expected (max 0 (long (or next-rx-seq 0)))
+        max-seq 281474976710655 ;; (2^48 - 1)
+        epoch-hi (long (* (quot expected 65536) 65536))
+        c0 (+ epoch-hi w16)
+        candidates (filter #(and (>= % 0) (<= % max-seq))
+                           [(- c0 65536) c0 (+ c0 65536)])]
+    (first (sort-by #(Math/abs (- (long %) expected)) candidates))))
+
 (defn decode-unified-record
-  "Decodes and authenticates an RFC 9147 DTLS 1.3 unified-header record (`0010 11EE`).
+  "Decodes and authenticates an RFC 9147 DTLS 1.3 unified-header record (`0010 11EE`),
+   reconstructing the full 48-bit sequence number via `:next-rx-seq` (RFC 9147 §4.2.2).
    Returns `{:ok? true :epoch :seq-num :content-type :plaintext}` or fail-closed `:diagnose`."
-  [record-bytes {:keys [epoch key iv sn-key]}]
+  [record-bytes {:keys [epoch key iv sn-key next-rx-seq]}]
   (let [rlen (b/blength record-bytes)]
     (if (< rlen 22)
       (fail-diagnose :dtls13-record-too-short {:length rlen})
@@ -364,10 +380,11 @@
               (fail-diagnose :dtls13-record-length-mismatch {:expected (+ 5 ct-len) :actual rlen})
               (let [ct (b/bslice record-bytes 5 rlen)
                     mask (compute-sn-mask sn-key ct)
-                    seq-num (bit-xor masked-seq mask)
+                    seq16 (bit-xor masked-seq mask)
+                    seq-num (reconstruct-seq-num seq16 next-rx-seq)
                     aad-hdr (b/bslice record-bytes 0 5)
-                    _ (write-u16! aad-hdr 1 seq-num)
-                    nonce (build-record-nonce iv epoch seq-num)
+                    _ (write-u16! aad-hdr 1 seq16)
+                    nonce (build-record-nonce iv seq-num)
                     inner (aes-128-gcm-decrypt key nonce aad-hdr ct)]
                 (if-not inner
                   (fail-diagnose :dtls13-aead-auth-failed {:epoch epoch :seq-num seq-num})
@@ -391,13 +408,14 @@
 
 (defn fragment-handshake-msg
   "Fragments a DTLS handshake message (`msg-type`, `msg-seq`, `body`) into 12-byte-header
-   handshake fragments such that each wrapped record stays `<= max-datagram-bytes`
-   (default `1,200 B`, reserving 13 B record header + 12 B handshake header)."
+   handshake fragments such that BOTH plaintext (`13 + 12 = 25 B`) AND encrypted DTLS 1.3
+   (`5 B unified hdr + 12 B hs hdr + 1 B inner ctype + 16 B GCM tag = 34 B`) wrapped records
+   stay `<= max-datagram-bytes` (default `1,200 B`)."
   ([msg-type msg-seq body]
    (fragment-handshake-msg msg-type msg-seq body DEFAULT-MAX-DATAGRAM-BYTES))
   ([msg-type msg-seq body max-datagram-bytes]
    (let [total-len (b/blength body)
-         max-frag (max 1 (- (long max-datagram-bytes) 25))]
+         max-frag (max 1 (- (long max-datagram-bytes) 34))]
      (if (zero? total-len)
        (let [hdr (b/alloc-bytes 12)]
          (b/bset-u8! hdr 0 (bit-and (long msg-type) 0xFF))
@@ -533,19 +551,19 @@
 ;; =============================================================================
 
 (defn negotiate-dtls-params
-  "Negotiates DTLS version and NamedGroup from client/server preference lists per the
+  "Negotiates DTLS version and NamedGroup using RFC 8446 server preference order per the
    exact 3-outcome matrix in `BIP-047-PHASE-3.md r2`:
    1. DTLS 1.3 + `X25519MLKEM768` (`0x11EC`) when both support 1.3 and `0x11EC`.
    2. DTLS 1.3 + `x25519` (`0x001D`) when both support 1.3 and peer lacks `0x11EC` (e.g., Safari 27+).
    3. DTLS 1.2 + `x25519`/`secp256r1` when peer only supports DTLS 1.2."
   [client-versions client-groups server-versions server-groups]
-  (let [s-vers (set server-versions)
-        s-grps (set server-groups)
-        chosen-v (some #(when (contains? s-vers %) %) client-versions)
-        chosen-g (some #(when (contains? s-grps %) %)
+  (let [c-vers (set client-versions)
+        c-grps (set client-groups)
+        chosen-v (some #(when (contains? c-vers %) %) server-versions)
+        chosen-g (some #(when (contains? c-grps %) %)
                        (if (= chosen-v DTLS-VERSION-1-3)
-                         client-groups
-                         (remove #(= % GROUP-X25519MLKEM768) client-groups)))]
+                         server-groups
+                         (remove #(= % GROUP-X25519MLKEM768) server-groups)))]
     (cond
       (nil? chosen-v)
       (fail-diagnose :no-common-dtls-version {:client client-versions :server server-versions})
@@ -615,6 +633,9 @@
     (not= X25519-PUB-BYTES (b/blength x25519-ss))
     (fail-diagnose :invalid-x25519-secret-length {:length (b/blength x25519-ss)})
 
+    (all-zero-bytes? mlkem-ss)
+    (fail-diagnose :degenerate-mlkem-secret)
+
     (all-zero-bytes? x25519-ss)
     (fail-diagnose :degenerate-x25519-secret)
 
@@ -653,9 +674,15 @@
            {:ss (js/Uint8Array. (.decapsulate noble (js/Uint8Array. ct-bytes) (js/Uint8Array. dk-bytes)))})))))
 
 #?(:clj
+   (def ^:private mlkem768-spki-header
+     "Standard 22-byte X.509 SPKI DER prefix for OID 2.16.840.1.101.3.4.4.2 (id-alg-ml-kem-768)."
+     (b/bytes-from-seq [0x30 0x82 0x04 0xB2 0x30 0x0B 0x06 0x09 0x60 0x86 0x48 0x01
+                        0x65 0x03 0x04 0x04 0x02 0x03 0x82 0x04 0xA1 0x00])))
+
+#?(:clj
    (defn- try-bc-kem-provider
-     "Probes BouncyCastle 1.87 `org.bouncycastle.pqc.crypto.mlkem.*` via runtime reflection so
-      `clj-datachannel/deps.edn` keeps zero compile-time BC dependency."
+     "Probes BouncyCastle 1.87 `org.bouncycastle.crypto.{generators,kems,params}.MLKEM*` via runtime
+      reflection so `clj-datachannel/deps.edn` keeps zero compile-time BC dependency."
      []
      (try
        (let [params-cls (Class/forName "org.bouncycastle.crypto.params.MLKEMParameters")
@@ -698,9 +725,52 @@
                              ext (object-array [ct-bytes]))}))))
        (catch Throwable _ nil))))
 
+#?(:clj
+   (defn- try-jdk-kem-provider
+     "Probes JDK 24/25+ native JCA `javax.crypto.KEM` + `KeyPairGenerator \"ML-KEM-768\"` via reflection."
+     []
+     (try
+       (let [kem-cls (Class/forName "javax.crypto.KEM")
+             kpg-m (.getMethod java.security.KeyPairGenerator "getInstance" (into-array Class [String]))
+             kf-m (.getMethod java.security.KeyFactory "getInstance" (into-array Class [String]))
+             kem-inst (.invoke (.getMethod kem-cls "getInstance" (into-array Class [String])) nil (object-array ["ML-KEM-768"]))
+             _ (.invoke kpg-m nil (object-array ["ML-KEM-768"]))
+             _ (.invoke kf-m nil (object-array ["ML-KEM-768"]))]
+         (reify IDtlsKemProvider
+           (kem-name [_] :jdk-native-mlkem768)
+           (mlkem768-keypair [_]
+             (let [kpg (.invoke kpg-m nil (object-array ["ML-KEM-768"]))
+                   kp (.generateKeyPair ^java.security.KeyPairGenerator kpg)
+                   pub-enc (.getEncoded (.getPublic kp))
+                   priv-enc (.getEncoded (.getPrivate kp))]
+               {:ek (if (> (b/blength pub-enc) MLKEM768-EK-BYTES)
+                      (b/bslice pub-enc (- (b/blength pub-enc) MLKEM768-EK-BYTES) (b/blength pub-enc))
+                      pub-enc)
+                :dk priv-enc}))
+           (mlkem768-encapsulate [_ ek-bytes]
+             (let [kf ^java.security.KeyFactory (.invoke kf-m nil (object-array ["ML-KEM-768"]))
+                   spki-ek (if (= MLKEM768-EK-BYTES (b/blength ek-bytes))
+                             (b/bconcat [mlkem768-spki-header ek-bytes])
+                             ek-bytes)
+                   pub (.generatePublic kf (java.security.spec.X509EncodedKeySpec. spki-ek))
+                   enc-m (.getMethod kem-cls "newEncapsulator" (into-array Class [java.security.PublicKey]))
+                   encr (.invoke enc-m kem-inst (object-array [pub]))
+                   encd (.invoke (.getMethod (.getClass encr) "encapsulate" (into-array Class [])) encr (object-array 0))]
+               {:ct (.invoke (.getMethod (.getClass encd) "encapsulation" (into-array Class [])) encd (object-array 0))
+                :ss (.getEncoded ^javax.crypto.SecretKey (.invoke (.getMethod (.getClass encd) "key" (into-array Class [])) encd (object-array 0)))}))
+           (mlkem768-decapsulate [_ dk-bytes ct-bytes]
+             (let [kf ^java.security.KeyFactory (.invoke kf-m nil (object-array ["ML-KEM-768"]))
+                   priv (.generatePrivate kf (java.security.spec.PKCS8EncodedKeySpec. dk-bytes))
+                   dec-m (.getMethod kem-cls "newDecapsulator" (into-array Class [java.security.PrivateKey]))
+                   decr (.invoke dec-m kem-inst (object-array [priv]))
+                   sk ^javax.crypto.SecretKey (.invoke (.getMethod (.getClass decr) "decapsulate" (into-array Class [(Class/forName "[B")])) decr (object-array [ct-bytes]))]
+               {:ss (.getEncoded sk)}))))
+       (catch Throwable _ nil))))
+
 (defn default-kem-provider
   "Returns the default `IDtlsKemProvider` for the active runtime (or `nil` if no ML-KEM-768
-   provider is on the classpath, in which case callers inject one or fall back to `x25519`)."
+   provider is on the classpath, in which case callers inject one or fall back to `x25519`).
+   JVM precedence: JDK 25+ native JCA -> BouncyCastle 1.87 runtime probe."
   []
-  #?(:clj (try-bc-kem-provider)
+  #?(:clj (or (try-jdk-kem-provider) (try-bc-kem-provider))
      :cljs (make-noble-kem-provider)))

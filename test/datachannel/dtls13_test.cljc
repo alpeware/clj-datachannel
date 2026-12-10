@@ -34,7 +34,15 @@
       (is (= "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
              (b/bytes->hex prk)))
       (is (= "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
-             (b/bytes->hex okm))))))
+             (b/bytes->hex okm)))))
+
+  (testing "RFC 9147 §4.2 / RFC 8446 §5.3 AEAD nonce is IV XOR (0x0000 || 48-bit seq_num), excluding epoch"
+    (let [iv (hex->bytes "000102030405060708090a0b")
+          n0 (dtls13/build-record-nonce iv 0)
+          n1 (dtls13/build-record-nonce iv 0x010203040506)]
+      (is (= "000102030405060708090a0b" (b/bytes->hex n0)))
+      ;; Bytes 4..5 MUST stay unchanged (XORed with 0x0000, NOT epoch!), bytes 6..11 XORed with 010203040506
+      (is (= "00010203040507050b0d0f0d" (b/bytes->hex n1))))))
 
 (deftest prop-dtls13-unified-record-roundtrip-and-tamper-fail-closed
   (testing "RFC 9147 unified record layer roundtrips with sn_key masking and fails closed on tamper"
@@ -103,7 +111,8 @@
                                                  rev-frags)]
                                (and
                                 (> (count frags) 1)
-                                (every? #(<= (+ 13 (b/blength %)) dtls13/DEFAULT-MAX-DATAGRAM-BYTES) frags)
+                                ;; Both plaintext (+13 B) AND encrypted unified (+22 B) records stay <= 1,200 B!
+                                (every? #(<= (+ 22 (b/blength %)) dtls13/DEFAULT-MAX-DATAGRAM-BYTES) frags)
                                 (true? (:ok? final))
                                 (= 1 (count (:completed final)))
                                 (= msg-seq (:msg-seq (first (:completed final))))
@@ -189,6 +198,24 @@
         (is (= :dtls13-downgrade-detected (:error bad)))
         (is (= :dtls13-downgrade-detected (get-in bad [:diagnose :reason])))))))
 
+(deftest dtls13-48bit-seq-num-wraparound-test
+  (testing "RFC 9147 §4.2.2 48-bit sequence number reconstruction survives 16-bit wraparound (>= 65536)"
+    (let [secret (b/bytes-from-seq (range 32))
+          keys-map (dtls13/derive-traffic-keys secret)
+          plain (b/utf8->bytes "dtls13-wraparound-ok")]
+      (doseq [s [65535 65536 65537 131072 200000]]
+        (let [rec (dtls13/encode-unified-record {:epoch 2
+                                                 :seq-num s
+                                                 :key (:key keys-map)
+                                                 :iv (:iv keys-map)
+                                                 :sn-key (:sn-key keys-map)
+                                                 :content-type dtls13/CONTENT-TYPE-APP-DATA
+                                                 :plaintext plain})
+              dec-res (dtls13/decode-unified-record rec (assoc keys-map :epoch 2 :next-rx-seq s))]
+          (is (true? (:ok? dec-res)))
+          (is (= s (:seq-num dec-res)))
+          (is (bytes= plain (:plaintext dec-res))))))))
+
 (deftest x25519mlkem768-key-share-and-combiner-test
   (testing "X25519MLKEM768 (0x11EC) wire shares (1216 B client / 1120 B server) and 64 B IKM combiner"
     (let [ek (b/alloc-bytes dtls13/MLKEM768-EK-BYTES)
@@ -205,7 +232,8 @@
           ss-x (b/bytes-from-seq (repeat 32 0x22))
           ikm (dtls13/combine-x25519mlkem768-secrets ss-kem ss-x)
           zero-x (b/alloc-bytes 32)
-          bad-ikm (dtls13/combine-x25519mlkem768-secrets ss-kem zero-x)]
+          bad-ikm (dtls13/combine-x25519mlkem768-secrets ss-kem zero-x)
+          bad-kem (dtls13/combine-x25519mlkem768-secrets zero-x ss-x)]
       (is (= dtls13/X25519MLKEM768-CLIENT-SHARE-BYTES (b/blength c-share)))
       (is (true? (:ok? c-dec)))
       (is (bytes= ek (:mlkem768-ek c-dec)))
@@ -217,7 +245,9 @@
       (is (true? (:ok? ikm)))
       (is (= 64 (b/blength (:ikm ikm))))
       (is (false? (:ok? bad-ikm)))
-      (is (= :degenerate-x25519-secret (:error bad-ikm)))))
+      (is (= :degenerate-x25519-secret (:error bad-ikm)))
+      (is (false? (:ok? bad-kem)))
+      (is (= :degenerate-mlkem-secret (:error bad-kem)))))
 
   (testing "IDtlsKemProvider default provider roundtrip (when available on runtime)"
     (when-let [prov (dtls13/default-kem-provider)]
@@ -225,7 +255,9 @@
             enc-res (dtls13/mlkem768-encapsulate prov (:ek kp-res))
             dec-res (dtls13/mlkem768-decapsulate prov (:dk kp-res) (:ct enc-res))]
         (is (= dtls13/MLKEM768-EK-BYTES (b/blength (:ek kp-res))))
-        (is (= dtls13/MLKEM768-DK-BYTES (b/blength (:dk kp-res))))
+        (if (= :jdk-native-mlkem768 (dtls13/kem-name prov))
+          (is (pos? (b/blength (:dk kp-res))))
+          (is (= dtls13/MLKEM768-DK-BYTES (b/blength (:dk kp-res)))))
         (is (= dtls13/MLKEM768-CT-BYTES (b/blength (:ct enc-res))))
         (is (= dtls13/MLKEM768-SS-BYTES (b/blength (:ss enc-res))))
         (is (bytes= (:ss enc-res) (:ss dec-res)))))))
