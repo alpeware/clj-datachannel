@@ -317,80 +317,106 @@
       (read-u16 mask16 0))))
 
 (defn encode-unified-record
-  "Encodes a DTLS 1.3 ciphertext record using the RFC 9147 Unified Header (`0010 11EE` =
-   no CID, 16-bit seq-num `S=1`, 16-bit length `L=1`, 2-bit low epoch `EE`), AES-128-GCM AEAD
-   over `plaintext || content-type` with the unmasked header as AAD, and `sn_key` XOR masking
-   on the transmitted 16-bit sequence number."
-  [{:keys [epoch seq-num key iv sn-key content-type plaintext]}]
+  "Encodes a DTLS 1.3 ciphertext record using the RFC 9147 Unified Header (`0010 S L E E` =
+   no CID, optional 16-bit vs 8-bit seq-num `S`, optional 16-bit length `L`, 2-bit low epoch `EE`),
+   AES-128-GCM AEAD over `plaintext || content-type` with the unmasked header as AAD, and `sn_key`
+   XOR masking on the transmitted sequence number (default `:seq16? true :has-len? true`)."
+  [{:keys [epoch seq-num key iv sn-key content-type plaintext seq16? has-len?]
+    :or {seq16? true has-len? true}}]
   (let [plain-bs (or plaintext b/empty-bytes)
         inner (b/bconcat [plain-bs (b/bytes-from-seq [(bit-and (long content-type) 0xFF)])])
         ct-len (+ (b/blength inner) 16)
-        hdr-byte (bit-or 0x20 0x08 0x04 (bit-and (long epoch) 0x03))
-        aad-hdr (b/alloc-bytes 5)
+        hdr-byte (bit-or 0x20
+                         (if seq16? 0x08 0x00)
+                         (if has-len? 0x04 0x00)
+                         (bit-and (long epoch) 0x03))
+        seq-len (if seq16? 2 1)
+        hdr-len (+ 1 seq-len (if has-len? 2 0))
+        aad-hdr (b/alloc-bytes hdr-len)
         _ (b/bset-u8! aad-hdr 0 hdr-byte)
-        _ (write-u16! aad-hdr 1 (bit-and (long seq-num) 0xFFFF))
-        _ (write-u16! aad-hdr 3 ct-len)
+        _ (if seq16?
+            (write-u16! aad-hdr 1 (bit-and (long seq-num) 0xFFFF))
+            (b/bset-u8! aad-hdr 1 (bit-and (long seq-num) 0xFF)))
+        _ (when has-len?
+            (write-u16! aad-hdr (+ 1 seq-len) ct-len))
         nonce (build-record-nonce iv seq-num)
         ct (aes-128-gcm-encrypt key nonce aad-hdr inner)
         mask (compute-sn-mask sn-key ct)
-        masked-seq (bit-xor (bit-and (long seq-num) 0xFFFF) mask)
-        wire-hdr (b/bslice aad-hdr 0 5)]
-    (write-u16! wire-hdr 1 masked-seq)
+        wire-hdr (b/bslice aad-hdr 0 hdr-len)]
+    (if seq16?
+      (write-u16! wire-hdr 1 (bit-xor (bit-and (long seq-num) 0xFFFF) mask))
+      (b/bset-u8! wire-hdr 1 (bit-xor (bit-and (long seq-num) 0xFF)
+                                      (bit-and (unsigned-bit-shift-right mask 8) 0xFF))))
     (b/bconcat [wire-hdr ct])))
 
 (defn reconstruct-seq-num
-  "RFC 9147 §4.2.2 reconstructs the full 48-bit sequence number from the 16-bit wire
-   `wire-seq16` and the receiver's expected `next-rx-seq` (default 0) by choosing the
-   valid 48-bit value congruent to `wire-seq16 (mod 65536)` numerically closest to `next-rx-seq`."
-  [wire-seq16 next-rx-seq]
-  (let [w16 (bit-and (long wire-seq16) 0xFFFF)
-        expected (max 0 (long (or next-rx-seq 0)))
-        max-seq 281474976710655 ;; (2^48 - 1)
-        epoch-hi (long (* (quot expected 65536) 65536))
-        c0 (+ epoch-hi w16)
-        candidates (filter #(and (>= % 0) (<= % max-seq))
-                           [(- c0 65536) c0 (+ c0 65536)])]
-    (first (sort-by #(Math/abs (- (long %) expected)) candidates))))
+  "RFC 9147 §4.2.2 reconstructs the full 48-bit sequence number from the 16-bit (or 8-bit)
+   wire sequence number and the receiver's expected `next-rx-seq` (default 0) by choosing the
+   valid 48-bit value congruent to `wire-seq (mod modulus)` numerically closest to `next-rx-seq`."
+  ([wire-seq16 next-rx-seq]
+   (reconstruct-seq-num wire-seq16 next-rx-seq 65536))
+  ([wire-seq next-rx-seq modulus]
+   (let [m (long modulus)
+         w (mod (long wire-seq) m)
+         expected (max 0 (long (or next-rx-seq 0)))
+         max-seq 281474976710655 ;; (2^48 - 1)
+         epoch-hi (long (* (quot expected m) m))
+         c0 (+ epoch-hi w)
+         candidates (filter #(and (>= % 0) (<= % max-seq))
+                            [(- c0 m) c0 (+ c0 m)])]
+     (first (sort-by #(Math/abs (- (long %) expected)) candidates)))))
 
 (defn decode-unified-record
-  "Decodes and authenticates an RFC 9147 DTLS 1.3 unified-header record (`0010 11EE`),
+  "Decodes and authenticates an RFC 9147 DTLS 1.3 unified-header record (`0010 S L E E`),
+   supporting all 4 `(S, L)` flag combinations (`S=0` 8-bit seq / `S=1` 16-bit seq,
+   `L=0` implicit datagram length / `L=1` explicit 16-bit length) as emitted by Chrome/BoringSSL,
    reconstructing the full 48-bit sequence number via `:next-rx-seq` (RFC 9147 §4.2.2).
-   Caller maintenance contract (`Axiom seq 1896 L3`): maintain per-epoch `:next-rx-seq`
-   updated as `(inc (max next-rx-seq (:seq-num res)))` after each authenticated record, and
-   reset `:next-rx-seq` to `0` on every epoch transition.
    Returns `{:ok? true :epoch :seq-num :content-type :plaintext}` or fail-closed `:diagnose`."
   [record-bytes {:keys [epoch key iv sn-key next-rx-seq]}]
   (let [rlen (b/blength record-bytes)]
-    (if (< rlen 22)
+    (if (< rlen 19)
       (fail-diagnose :dtls13-record-too-short {:length rlen})
       (let [hdr-byte (b/bget-u8 record-bytes 0)
             fixed-bits (bit-and hdr-byte 0xE0)
             has-cid? (pos? (bit-and hdr-byte 0x10))
             seq16? (pos? (bit-and hdr-byte 0x08))
             has-len? (pos? (bit-and hdr-byte 0x04))
-            epoch-low (bit-and hdr-byte 0x03)]
+            epoch-low (bit-and hdr-byte 0x03)
+            seq-len (if seq16? 2 1)
+            hdr-len (+ 1 seq-len (if has-len? 2 0))]
         (cond
           (not= fixed-bits 0x20)
           (fail-diagnose :dtls13-invalid-unified-header {:hdr-byte hdr-byte})
 
-          (or has-cid? (not seq16?) (not has-len?))
+          has-cid?
           (fail-diagnose :dtls13-unsupported-header-flags {:hdr-byte hdr-byte})
 
           (not= epoch-low (bit-and (long epoch) 0x03))
           (fail-diagnose :dtls13-epoch-mismatch {:expected-low (bit-and (long epoch) 0x03)
                                                  :actual-low epoch-low})
 
+          (< rlen (+ hdr-len 17))
+          (fail-diagnose :dtls13-record-too-short {:length rlen :hdr-len hdr-len})
+
           :else
-          (let [masked-seq (read-u16 record-bytes 1)
-                ct-len (read-u16 record-bytes 3)]
-            (if (or (< ct-len 17) (not= rlen (+ 5 ct-len)))
-              (fail-diagnose :dtls13-record-length-mismatch {:expected (+ 5 ct-len) :actual rlen})
-              (let [ct (b/bslice record-bytes 5 rlen)
+          (let [ct-len (if has-len?
+                         (read-u16 record-bytes (+ 1 seq-len))
+                         (- rlen hdr-len))]
+            (if (or (< ct-len 17) (not= rlen (+ hdr-len ct-len)))
+              (fail-diagnose :dtls13-record-length-mismatch {:expected (+ hdr-len ct-len) :actual rlen})
+              (let [ct (b/bslice record-bytes hdr-len rlen)
                     mask (compute-sn-mask sn-key ct)
-                    seq16 (bit-xor masked-seq mask)
-                    seq-num (reconstruct-seq-num seq16 next-rx-seq)
-                    aad-hdr (b/bslice record-bytes 0 5)
-                    _ (write-u16! aad-hdr 1 seq16)
+                    aad-hdr (b/bslice record-bytes 0 hdr-len)
+                    seq-num (if seq16?
+                              (let [masked-seq (read-u16 record-bytes 1)
+                                    seq16 (bit-xor masked-seq mask)]
+                                (write-u16! aad-hdr 1 seq16)
+                                (reconstruct-seq-num seq16 next-rx-seq 65536))
+                              (let [masked-seq (b/bget-u8 record-bytes 1)
+                                    mask8 (bit-and (unsigned-bit-shift-right mask 8) 0xFF)
+                                    seq8 (bit-xor masked-seq mask8)]
+                                (b/bset-u8! aad-hdr 1 seq8)
+                                (reconstruct-seq-num seq8 next-rx-seq 256)))
                     nonce (build-record-nonce iv seq-num)
                     inner (aes-128-gcm-decrypt key nonce aad-hdr ct)]
                 (if-not inner
@@ -943,6 +969,7 @@
 (def ^:const HS-HELLO-VERIFY-REQUEST "DTLS 1.2 HelloVerifyRequest handshake type (3)." 3)
 (def ^:const HS-ENCRYPTED-EXTENSIONS "DTLS 1.3 EncryptedExtensions handshake type (8)." 8)
 (def ^:const HS-CERTIFICATE "DTLS 1.3 Certificate handshake type (11)." 11)
+(def ^:const HS-CERTIFICATE-REQUEST "DTLS 1.3 CertificateRequest handshake type (13)." 13)
 (def ^:const HS-CERTIFICATE-VERIFY "DTLS 1.3 CertificateVerify handshake type (15)." 15)
 (def ^:const HS-FINISHED "DTLS 1.3 Finished handshake type (20)." 20)
 
@@ -1027,10 +1054,12 @@
           (recur vend (assoc exts etype (b/bslice bs vstart vend))))))))
 
 (defn encode-client-hello-body
-  "Encodes RFC 9147 DTLS 1.3 ClientHello body (`legacy_version = 0xFEFD`, `supported_versions`,
-   `supported_groups`, and `key_share` entries `[{:group g :key-exchange bytes} ...]`)."
-  [{:keys [random versions groups key-shares]}]
-  (let [sv-bytes (let [buf (b/alloc-bytes (+ 1 (* 2 (count versions))))]
+  "Encodes RFC 9147 DTLS 1.3 ClientHello body (`legacy_version = 0xFEFD`, optional `session-id`,
+   `supported_versions`, `supported_groups`, `signature_algorithms`, and `key_share`)."
+  [{:keys [random session-id versions groups key-shares]}]
+  (let [sid (or session-id b/empty-bytes)
+        sid-len (b/blength sid)
+        sv-bytes (let [buf (b/alloc-bytes (+ 1 (* 2 (count versions))))]
                    (b/bset-u8! buf 0 (* 2 (count versions)))
                    (doseq [[idx v] (map-indexed vector versions)]
                      (write-u16! buf (+ 1 (* 2 idx)) v))
@@ -1055,11 +1084,11 @@
                                        (encode-ext EXT-SIGNATURE-ALGORITHMS sa-bytes)
                                        (encode-ext EXT-KEY-SHARE ks-bytes)]))
         fixed (b/bytes-from-seq [0xFE 0xFD]) ;; legacy_version = DTLS 1.2
-        tail (b/bytes-from-seq [0x00 ;; session_id len = 0
-                                0x00 ;; cookie len = 0
+        sid-hdr (b/bytes-from-seq [(bit-and sid-len 0xFF)])
+        tail (b/bytes-from-seq [0x00 ;; cookie len = 0
                                 0x00 0x02 0x13 0x01 ;; cipher_suites = [TLS_AES_128_GCM_SHA256]
                                 0x01 0x00])] ;; compression = [null]
-    (b/bconcat [fixed random tail exts])))
+    (b/bconcat [fixed random sid-hdr sid tail exts])))
 
 (defn parse-client-hello-body
   "Parses a DTLS ClientHello body, returning `{:ok? true :legacy-version :random :versions :groups :key-shares}`."
@@ -1120,6 +1149,7 @@
                     {:ok? true
                      :legacy-version legacy-v
                      :random random
+                     :session-id (b/bslice body 35 pos1)
                      :versions versions
                      :groups groups
                      :signature-algorithms sig-algs
@@ -1132,10 +1162,12 @@
     (boolean (and (:ok? p) (some #(= % DTLS-VERSION-1-3) (:versions p))))))
 
 (defn encode-server-hello-body
-  "Encodes RFC 9147 DTLS 1.3 ServerHello body (`legacy_version = 0xFEFD`, `supported_versions = 0xFEFC`,
-   and selected `key_share`)."
-  [{:keys [random group key-exchange]}]
-  (let [sv-bytes (let [b2 (b/alloc-bytes 2)] (write-u16! b2 0 DTLS-VERSION-1-3) b2)
+  "Encodes RFC 9147 DTLS 1.3 ServerHello body (`legacy_version = 0xFEFD`, `legacy_session_id_echo`,
+   `supported_versions = 0xFEFC`, and selected `key_share`)."
+  [{:keys [random session-id group key-exchange]}]
+  (let [sid (or session-id b/empty-bytes)
+        sid-hdr (b/bytes-from-seq [(bit-and (b/blength sid) 0xFF)])
+        sv-bytes (let [b2 (b/alloc-bytes 2)] (write-u16! b2 0 DTLS-VERSION-1-3) b2)
         ks-hdr (b/alloc-bytes 4)
         _ (write-u16! ks-hdr 0 group)
         _ (write-u16! ks-hdr 2 (b/blength key-exchange))
@@ -1143,11 +1175,11 @@
         exts (encode-vec16 (b/bconcat [(encode-ext EXT-SUPPORTED-VERSIONS sv-bytes)
                                        (encode-ext EXT-KEY-SHARE ks-bytes)]))
         fixed (b/bytes-from-seq [0xFE 0xFD])
-        tail (b/bytes-from-seq [0x00 0x13 0x01 0x00])]
-    (b/bconcat [fixed random tail exts])))
+        tail (b/bytes-from-seq [0x13 0x01 0x00])]
+    (b/bconcat [fixed random sid-hdr sid tail exts])))
 
 (defn parse-server-hello-body
-  "Parses a DTLS ServerHello body, returning `{:ok? true :legacy-version :random :version :group :key-exchange}`."
+  "Parses a DTLS ServerHello body, returning `{:ok? true :legacy-version :random :session-id :version :group :key-exchange}`."
   [body]
   (let [n (b/blength body)]
     (if (< n 38)
@@ -1155,6 +1187,9 @@
       (let [legacy-v (read-u16 body 0)
             random (b/bslice body 2 34)
             sid-len (b/bget-u8 body 34)
+            sid (if (<= (+ 35 sid-len) n)
+                  (b/bslice body 35 (+ 35 sid-len))
+                  b/empty-bytes)
             pos1 (+ 35 sid-len 3) ;; cipher_suite(2) + compression(1)
             exts (if (<= (+ pos1 2) n)
                    (let [ext-len (read-u16 body pos1)]
@@ -1172,9 +1207,24 @@
         {:ok? true
          :legacy-version legacy-v
          :random random
+         :session-id sid
          :version version
          :group ks-group
          :key-exchange ks-bytes}))))
+
+(defn- encode-certificate-request-body
+  "RFC 8446 §4.3.2 encodes DTLS 1.3 CertificateRequest with empty context and mandatory
+   `signature_algorithms` extension (`0x000D`) so real browsers (Chrome/BoringSSL, Firefox, Safari)
+   emit client `Certificate` + `CertificateVerify` for WebRTC mutual fingerprint auth."
+  []
+  (let [sa-bytes (b/bytes-from-seq [0x00 0x0A
+                                    0x04 0x03 ;; ecdsa_secp256r1_sha256
+                                    0x05 0x03 ;; ecdsa_secp384r1_sha384
+                                    0x08 0x04 ;; rsa_pss_rsae_sha256
+                                    0x08 0x05 ;; rsa_pss_rsae_sha384
+                                    0x08 0x06]) ;; rsa_pss_rsae_sha512
+        exts (encode-vec16 (encode-ext EXT-SIGNATURE-ALGORITHMS sa-bytes))]
+    (b/bconcat [(b/bytes-from-seq [0x00]) exts])))
 
 (defn- encode-certificate-body
   [cert-der]
@@ -1368,7 +1418,12 @@
       [(assoc (update state :diagnostics conj (:diagnose parsed)) :phase :failed) []]
       (if-not (some #(= % DTLS-VERSION-1-3) (:versions parsed))
         [(assoc state :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) []]
-        (let [neg (negotiate-dtls-params (:versions parsed) (:groups parsed)
+        (let [offered-shares (:key-shares parsed)
+              effective-groups (if (seq offered-shares)
+                                 (let [with-share (vec (filter #(contains? offered-shares %) (:groups parsed)))]
+                                   (if (seq with-share) with-share (:groups parsed)))
+                                 (:groups parsed))
+              neg (negotiate-dtls-params (:versions parsed) effective-groups
                                          (:supported-versions state) (:supported-groups state))]
           (cond
             (not (:ok? neg))
@@ -1379,7 +1434,7 @@
 
             :else
             (let [grp (:group neg)
-                  peer-share (get (:key-shares parsed) grp)
+                  peer-share (get offered-shares grp)
                   x-kp (x25519-keypair)
                   kex-res (if (= grp GROUP-X25519MLKEM768)
                             (let [dec-s (decode-x25519mlkem768-client-share peer-share)]
@@ -1400,6 +1455,7 @@
               (if-not (:ok? kex-res)
                 [(assoc (update state :diagnostics conj (:diagnose kex-res)) :phase :failed) []]
                 (let [sh-body (encode-server-hello-body {:random (random-bytes 32)
+                                                         :session-id (:session-id parsed)
                                                          :group grp
                                                          :key-exchange (:server-share kex-res)})
                       s1 (-> state
@@ -1419,8 +1475,11 @@
                       ee-body (b/bytes-from-seq [0x00 0x00])
                       s4 (append-transcript s3 HS-ENCRYPTED-EXTENSIONS ee-body)
                       [s5 pkts-ee items-ee] (emit-encrypted-hs-packets s4 HS-ENCRYPTED-EXTENSIONS ee-body)
-                      cert-body (encode-certificate-body (:cert-der s5))
-                      s6 (append-transcript s5 HS-CERTIFICATE cert-body)
+                      cr-body (encode-certificate-request-body)
+                      s5b (append-transcript s5 HS-CERTIFICATE-REQUEST cr-body)
+                      [s5c pkts-cr items-cr] (emit-encrypted-hs-packets s5b HS-CERTIFICATE-REQUEST cr-body)
+                      cert-body (encode-certificate-body (:cert-der s5c))
+                      s6 (append-transcript s5c HS-CERTIFICATE cert-body)
                       [s7 pkts-cert items-cert] (emit-encrypted-hs-packets s6 HS-CERTIFICATE cert-body)
                       cv-sig (sign-certificate-verify (:priv-key s7) true (transcript-hash s7))]
                   (if-not cv-sig
@@ -1434,10 +1493,10 @@
                           app-secrets (derive-app-traffic-secrets (:master-secret sched) (transcript-hash s11))
                           s12 (assoc s11
                                      :phase :wait-client-finished
-                                     :last-flight-items (vec (concat items-sh items-ee items-cert items-cv items-fin))
+                                     :last-flight-items (vec (concat items-sh items-ee items-cr items-cert items-cv items-fin))
                                      :tx-app-keys (derive-traffic-keys (:server-app-secret app-secrets))
                                      :rx-app-keys (derive-traffic-keys (:client-app-secret app-secrets)))]
-                      [s12 (vec (concat pkts-sh pkts-ee pkts-cert pkts-cv pkts-fin))])))))))))))
+                      [s12 (vec (concat pkts-sh pkts-ee pkts-cr pkts-cert pkts-cv pkts-fin))])))))))))))
 
 (defn- process-client-server-hello
   [state sh-body]
@@ -1488,6 +1547,9 @@
     (cond
       (= msg-type HS-ENCRYPTED-EXTENSIONS)
       [(append-transcript state HS-ENCRYPTED-EXTENSIONS body) []]
+
+      (= msg-type HS-CERTIFICATE-REQUEST)
+      [(append-transcript state HS-CERTIFICATE-REQUEST body) []]
 
       (= msg-type HS-CERTIFICATE)
       (if-let [peer-der (parse-certificate-body body)]
@@ -1605,9 +1667,67 @@
           [state [] b/empty-bytes]
           completed))
 
-(defn step-dtls13
-  "Pure RFC 9147 DTLS 1.3 state machine step: ingests a single incoming UDP datagram
-   (plaintext epoch-0 record or unified epoch-2/3 record) and returns `[new-state out-packets app-data]`."
+(defn- ingest-handshake-fragments
+  "Ingests one or more concatenated DTLS handshake fragments from a single record payload
+   (BoringSSL/Chrome frequently coalesces Certificate + CertificateVerify + Finished in one record)."
+  [reassembler payload-bytes]
+  (let [n (b/blength payload-bytes)]
+    (if (< n 12)
+      (fail-diagnose :malformed-hs-fragment {:length n})
+      (loop [off 0
+             r reassembler
+             completed []]
+        (if (>= off n)
+          {:ok? true :reassembler r :completed completed}
+          (if (< (- n off) 12)
+            (fail-diagnose :malformed-hs-fragment {:offset off :remaining (- n off)})
+            (let [frag-len (read-u24 payload-bytes (+ off 9))
+                  end (+ off 12 frag-len)]
+              (if (> end n)
+                (fail-diagnose :malformed-hs-fragment {:offset off :frag-len frag-len :length n})
+                (let [res (ingest-handshake-fragment r (b/bslice payload-bytes off end))]
+                  (if-not (:ok? res)
+                    res
+                    (recur end (:reassembler res) (into completed (:completed res)))))))))))))
+
+(defn- split-dtls-datagram-records
+  "Splits a UDP datagram containing one or more coalesced DTLS 1.3 unified records and/or
+   plaintext epoch-0 records into individual record byte slices (RFC 9147 §4)."
+  [in-bytes]
+  (let [n (b/blength in-bytes)]
+    (loop [off 0
+           recs []]
+      (if (>= off n)
+        recs
+        (let [b0 (b/bget-u8 in-bytes off)]
+          (cond
+            ;; Unified Header DTLS 1.3 ciphertext record (001C S L E E)
+            (= 0x20 (bit-and b0 0xE0))
+            (let [seq16? (pos? (bit-and b0 0x08))
+                  has-len? (pos? (bit-and b0 0x04))
+                  seq-len (if seq16? 2 1)
+                  hdr-len (+ 1 seq-len (if has-len? 2 0))]
+              (if (and has-len? (<= (+ off hdr-len) n))
+                (let [ct-len (read-u16 in-bytes (+ off 1 seq-len))
+                      rec-end (+ off hdr-len ct-len)]
+                  (if (<= rec-end n)
+                    (recur rec-end (conj recs (b/bslice in-bytes off rec-end)))
+                    (conj recs (b/bslice in-bytes off n))))
+                ;; L=0 (or truncated): consumes rest of datagram
+                (conj recs (b/bslice in-bytes off n))))
+
+            ;; Plaintext DTLS record (13-byte header)
+            (<= (+ off 13) n)
+            (let [flen (read-u16 in-bytes (+ off 11))
+                  rec-end (+ off 13 flen)]
+              (if (<= rec-end n)
+                (recur rec-end (conj recs (b/bslice in-bytes off rec-end)))
+                (conj recs (b/bslice in-bytes off n))))
+
+            :else
+            (conj recs (b/bslice in-bytes off n))))))))
+
+(defn- step-dtls13-single-record
   [state in-bytes]
   (let [n (b/blength in-bytes)]
     (cond
@@ -1615,10 +1735,7 @@
       [state [] b/empty-bytes]
 
       (zero? n)
-      (if (and (:client-mode state) (= :init (:phase state)))
-        (let [[s' pkts] (start-client-handshake state)]
-          [s' pkts b/empty-bytes])
-        [state [] b/empty-bytes])
+      [state [] b/empty-bytes]
 
       ;; Unified Header DTLS 1.3 ciphertext record (001C S L E E)
       (= 0x20 (bit-and (b/bget-u8 in-bytes 0) 0xE0))
@@ -1633,7 +1750,7 @@
               (let [s1 (assoc state :rx-ep2-next-seq (inc (max (:rx-ep2-next-seq state) (:seq-num dec-r))))]
                 (cond
                   (= CONTENT-TYPE-HANDSHAKE (:content-type dec-r))
-                  (let [ing (ingest-handshake-fragment (:reassembler-ep2 s1) (:plaintext dec-r))]
+                  (let [ing (ingest-handshake-fragments (:reassembler-ep2 s1) (:plaintext dec-r))]
                     (if-not (:ok? ing)
                       [(update s1 :diagnostics conj (:diagnose ing)) [] b/empty-bytes]
                       (let [s2 (assoc s1 :reassembler-ep2 (:reassembler ing))]
@@ -1681,7 +1798,7 @@
         (if (not= n (+ 13 flen))
           [(update state :diagnostics conj {:effect :diagnose :reason :dtls13-record-length-mismatch}) [] b/empty-bytes]
           (let [frag (b/bslice in-bytes 13 n)
-                ing (ingest-handshake-fragment (:reassembler-ep0 state) frag)]
+                ing (ingest-handshake-fragments (:reassembler-ep0 state) frag)]
             (if-not (:ok? ing)
               [(update state :diagnostics conj (:diagnose ing)) [] b/empty-bytes]
               (let [s1 (assoc state :reassembler-ep0 (:reassembler ing))]
@@ -1713,6 +1830,33 @@
       :else
       [state [] b/empty-bytes])))
 
+(defn step-dtls13
+  "Pure RFC 9147 DTLS 1.3 state machine step: ingests a UDP datagram containing one or more
+   coalesced DTLS records (plaintext epoch-0 or unified epoch-2/3) and returns
+   `[new-state out-packets app-data]`."
+  [state in-bytes]
+  (let [n (b/blength in-bytes)]
+    (cond
+      (= :failed (:phase state))
+      [state [] b/empty-bytes]
+
+      (zero? n)
+      (if (and (:client-mode state) (= :init (:phase state)))
+        (let [[s' pkts] (start-client-handshake state)]
+          [s' pkts b/empty-bytes])
+        [state [] b/empty-bytes])
+
+      :else
+      (let [[s' pkts app-chunks]
+            (reduce (fn [[st acc-pkts acc-app] rec]
+                      (let [[st' p' a'] (step-dtls13-single-record st rec)]
+                        [st'
+                         (into acc-pkts p')
+                         (if (pos? (b/blength a')) (conj acc-app a') acc-app)]))
+                    [state [] []]
+                    (split-dtls-datagram-records in-bytes))]
+        [s' pkts (if (seq app-chunks) (b/bconcat app-chunks) b/empty-bytes)]))))
+
 (defn wrap-dtls13-app-data
   "Pure epoch-3 application data encryption returning `[new-state {:status :ok :bytes ...}]`."
   [state plain-bytes]
@@ -1728,17 +1872,41 @@
     [state {:status :not-ready :bytes nil}]))
 
 (defn unwrap-dtls13-app-data
-  "Pure epoch-3 application data decryption returning `[new-state {:status :ok/:error :bytes ...}]`."
+  "Pure epoch-3 application data decryption supporting coalesced records (including late
+   epoch-2 ACKs alongside epoch-3 app-data) and returning `[new-state {:status :ok/:error :bytes ...}]`."
   [state net-bytes]
   (if (and (= :finished (:phase state)) (:rx-app-keys state))
-    (let [dec-r (decode-unified-record net-bytes (assoc (:rx-app-keys state)
-                                                        :epoch 3
-                                                        :next-rx-seq (:rx-ep3-next-seq state)))]
-      (if (:ok? dec-r)
-        [(assoc state
-                :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r)))
-                :last-flight-items [])
-         {:status :ok :bytes (:plaintext dec-r)}]
-        [(update state :diagnostics conj (:diagnose dec-r))
-         {:status :error :error (:error dec-r) :bytes nil}]))
+    (let [recs (split-dtls-datagram-records net-bytes)]
+      (loop [rs recs
+             st state
+             chunks []]
+        (if (empty? rs)
+          [st {:status :ok
+               :bytes (if (seq chunks) (b/bconcat chunks) b/empty-bytes)}]
+          (let [rec (first rs)
+                b0 (when (pos? (b/blength rec)) (b/bget-u8 rec 0))
+                ep-low (when (and b0 (= 0x20 (bit-and b0 0xE0))) (bit-and b0 0x03))]
+            (cond
+              (= ep-low 3)
+              (let [dec-r (decode-unified-record rec (assoc (:rx-app-keys st)
+                                                            :epoch 3
+                                                            :next-rx-seq (:rx-ep3-next-seq st)))]
+                (if (:ok? dec-r)
+                  (let [st' (assoc st
+                                   :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq st) (:seq-num dec-r)))
+                                   :last-flight-items [])
+                        chunks' (if (= CONTENT-TYPE-APP-DATA (:content-type dec-r))
+                                  (conj chunks (:plaintext dec-r))
+                                  chunks)]
+                    (recur (rest rs) st' chunks'))
+                  [(update st :diagnostics conj (:diagnose dec-r))
+                   {:status :error :error (:error dec-r) :bytes nil}]))
+
+              (= ep-low 2)
+              (let [[st' _ _] (step-dtls13-single-record st rec)]
+                (recur (rest rs) st' chunks))
+
+              :else
+              [(update st :diagnostics conj {:effect :diagnose :reason :dtls13-unexpected-app-record})
+               {:status :error :error :dtls13-unexpected-app-record :bytes nil}])))))
     [state {:status :not-ready :bytes nil}]))

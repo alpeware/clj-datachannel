@@ -429,3 +429,109 @@
           [s1 _ _] (dtls13/step-dtls13 s0 ch-rec)]
       (is (= :failed (:phase s1)))
       (is (seq (:diagnostics s1))))))
+
+(deftest dtls13-unified-record-s0-and-l0-flags-test
+  (testing "RFC 9147 §4.2.3: decode-unified-record supports S=0 (8-bit seq) and L=0 (omitted length) flags used by Chrome/BoringSSL"
+    (let [secret (b/bytes-from-seq (range 32))
+          keys-map (dtls13/derive-traffic-keys secret)
+          plain (b/utf8->bytes "boringssl-s0-l0-ok")]
+      (doseq [[s-flag l-flag seq-n] [[false true 7]
+                                     [true false 42]
+                                     [false false 255]
+                                     [false true 260]]]
+        (let [rec (dtls13/encode-unified-record {:epoch 2
+                                                 :seq-num seq-n
+                                                 :seq16? s-flag
+                                                 :has-len? l-flag
+                                                 :key (:key keys-map)
+                                                 :iv (:iv keys-map)
+                                                 :sn-key (:sn-key keys-map)
+                                                 :content-type dtls13/CONTENT-TYPE-APP-DATA
+                                                 :plaintext plain})
+              dec-r (dtls13/decode-unified-record rec (assoc keys-map :epoch 2 :next-rx-seq seq-n))]
+          (is (true? (:ok? dec-r)) (str "failed for s16=" s-flag " len=" l-flag " seq=" seq-n " res=" (pr-str dec-r)))
+          (is (= seq-n (:seq-num dec-r)))
+          (is (= dtls13/CONTENT-TYPE-APP-DATA (:content-type dec-r)))
+          (is (bytes= plain (:plaintext dec-r))))))))
+
+(deftest dtls13-boringssl-chrome155-wire-interop-test
+  (testing "Phase 3B.3: Chrome 155 / BoringSSL interop — session-id echo, key_share fallback, CertificateRequest (13), coalesced fragments & S=0/L=0 multi-record datagram"
+    (let [c-cert (dtls/generate-cert)
+          s-cert (dtls/generate-cert)
+          c-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert c-cert))
+                           :priv-key (:key c-cert)}
+                     :cljs (dtls/create-ssl-context (:cert c-cert) (:key c-cert)))
+          s-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert s-cert))
+                           :priv-key (:key s-cert)}
+                     :cljs (dtls/create-ssl-context (:cert s-cert) (:key s-cert)))
+          s0 (dtls13/init-dtls13-state (assoc s-creds :client-mode false))
+          x-kp (dtls13/x25519-keypair)
+          sid32 (b/bytes-from-seq (range 10 42))
+          ;; Client advertises [X25519MLKEM768, X25519] but sends key_share ONLY for X25519 + 32-byte legacy_session_id
+          ch-body (dtls13/encode-client-hello-body {:random (b/bytes-from-seq (range 32))
+                                                    :session-id sid32
+                                                    :versions [dtls13/DTLS-VERSION-1-3 dtls13/DTLS-VERSION-1-2]
+                                                    :groups [dtls13/GROUP-X25519MLKEM768 dtls13/GROUP-X25519]
+                                                    :key-shares [{:group dtls13/GROUP-X25519
+                                                                  :key-exchange (:pub x-kp)}]})
+          ch-frag (first (dtls13/fragment-handshake-msg dtls13/HS-CLIENT-HELLO 0 ch-body dtls13/DEFAULT-MAX-DATAGRAM-BYTES))
+          ch-rec (dtls13/wrap-plaintext-record dtls13/CONTENT-TYPE-HANDSHAKE 0 0 ch-frag)
+          [s1 s-flight _] (dtls13/step-dtls13 s0 ch-rec)
+          ;; Server must negotiate x25519 in 1-RTT, echo sid32, and include HS-CERTIFICATE-REQUEST (13) in transcript!
+          sh-pkt (first s-flight)
+          sh-body (b/bslice sh-pkt 25 (b/blength sh-pkt))
+          parsed-sh (dtls13/parse-server-hello-body sh-body)]
+      (is (= :wait-client-finished (:phase s1)))
+      (is (= dtls13/GROUP-X25519 (:negotiated-group s1)))
+      (is (true? (:ok? parsed-sh)))
+      (is (bytes= sid32 (:session-id parsed-sh)))
+      ;; Verify HS-CERTIFICATE-REQUEST (13) is present in server's transcript (index 3: CH, SH, EE, CR, Cert, CV, Fin)
+      (is (= dtls13/HS-CERTIFICATE-REQUEST (b/bget-u8 (nth (:transcript s1) 3) 0)))
+      ;; Now drive a standard dtls13 client through s-flight? Even better: verify coalesced S=0/L=1 + S=0/L=0 datagram!
+      (let [c0 (dtls13/init-dtls13-state (assoc c-creds :client-mode true))
+            [c1 ch2 _] (dtls13/step-dtls13 c0 b/empty-bytes)
+            s0b (dtls13/init-dtls13-state (assoc s-creds :client-mode false))
+            [s1b s-fl2 _] (reduce (fn [[st pkts _] p]
+                                    (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                                      [st' (into pkts p') a']))
+                                  [s0b [] b/empty-bytes] ch2)
+            ;; Coalesce ALL server flight packets into ONE single UDP datagram and feed to client!
+            [c2 c-fl2 _] (dtls13/step-dtls13 c1 (b/bconcat s-fl2))
+            ;; Coalesce ALL client flight packets + an epoch-3 S=0/L=0 AppData record into ONE UDP datagram!
+            sctp-init (b/utf8->bytes "chrome155-sctp-init")
+            ep3-s0-l0 (dtls13/encode-unified-record {:epoch 3
+                                                     :seq-num 0
+                                                     :seq16? false
+                                                     :has-len? false
+                                                     :key (get-in c2 [:tx-app-keys :key])
+                                                     :iv (get-in c2 [:tx-app-keys :iv])
+                                                     :sn-key (get-in c2 [:tx-app-keys :sn-key])
+                                                     :content-type dtls13/CONTENT-TYPE-APP-DATA
+                                                     :plaintext sctp-init})
+            [s2 _ app-got] (dtls13/step-dtls13 s1b (b/bconcat (conj c-fl2 ep3-s0-l0)))
+            ;; Also test unwrap-dtls13-app-data with coalesced [epoch-2 ACK (S=0, L=1), epoch-3 AppData (S=0, L=0)]
+            ack-rec (dtls13/encode-unified-record {:epoch 2
+                                                   :seq-num 9
+                                                   :seq16? false
+                                                   :has-len? true
+                                                   :key (get-in c2 [:tx-hs-keys :key])
+                                                   :iv (get-in c2 [:tx-hs-keys :iv])
+                                                   :sn-key (get-in c2 [:tx-hs-keys :sn-key])
+                                                   :content-type dtls13/CONTENT-TYPE-ACK
+                                                   :plaintext (dtls13/encode-ack-record [{:epoch 2 :seq 0}])})
+            app2 (b/utf8->bytes "chrome155-sctp-data")
+            ep3-2 (dtls13/encode-unified-record {:epoch 3
+                                                 :seq-num 1
+                                                 :seq16? false
+                                                 :has-len? false
+                                                 :key (get-in c2 [:tx-app-keys :key])
+                                                 :iv (get-in c2 [:tx-app-keys :iv])
+                                                 :sn-key (get-in c2 [:tx-app-keys :sn-key])
+                                                 :content-type dtls13/CONTENT-TYPE-APP-DATA
+                                                 :plaintext app2})
+            [_ unw-res] (dtls13/unwrap-dtls13-app-data s2 (b/bconcat [ack-rec ep3-2]))]
+        (is (= :finished (:phase c2)))
+        (is (= :finished (:phase s2)))
+        (is (bytes= sctp-init app-got))
+        (is (= :ok (:status unw-res)))
+        (is (bytes= app2 (:bytes unw-res)))))))
