@@ -284,3 +284,148 @@
           conn-legacy (core/create-connection {:ice-role :controlling :dtls-version :dtls-1.2} true)]
       (is (satisfies? dtls/IDtlsNegotiationInfo (:dtls/engine conn-default)))
       (is (not (satisfies? dtls/IDtlsNegotiationInfo (:dtls/engine conn-legacy)))))))
+
+(deftest dtls13-lossy-udp-retransmission-property-test
+  (testing "Axiom seq 1901 M1: DTLS 1.3 flight retransmission via handle-timeout converges under dropped/reordered UDP flights"
+    (let [res (tc/quick-check
+               15
+               (prop/for-all [drop-c1 (gen/choose 0 2)
+                              drop-s1 (gen/choose 0 5)
+                              drop-c2 (gen/choose 0 3)
+                              reverse-s1? gen/boolean]
+                             (let [c-cert (dtls/generate-cert)
+                                   s-cert (dtls/generate-cert)
+                                   c-ctx (dtls/create-ssl-context (:cert c-cert) (:key c-cert))
+                                   s-ctx (dtls/create-ssl-context (:cert s-cert) (:key s-cert))
+                                   c-eng (dtls/create-engine c-ctx true {:dtls-version :dtls-1.3})
+                                   s-eng (dtls/create-engine s-ctx false {:dtls-version :dtls-1.3})
+                                   _ (dtls/begin-handshake! c-eng)
+                                   _ (dtls/begin-handshake! s-eng)
+                                   drop-one (fn [pkts idx]
+                                              (if (and (seq pkts) (< idx (count pkts)))
+                                                (vec (concat (subvec (vec pkts) 0 idx)
+                                                             (subvec (vec pkts) (inc idx))))
+                                                (vec pkts)))
+                                   c1-init (:packets (dtls/handshake-step c-eng b/empty-bytes))
+                                   ;; Drop one packet from initial ClientHello flight
+                                   c1-lossy (drop-one c1-init drop-c1)]
+                               (loop [rounds 0
+                                      c->s c1-lossy
+                                      s->c []
+                                      dropped-s1? false
+                                      dropped-c2? false]
+                                 (cond
+                                   (and (dtls/handshake-finished? c-eng)
+                                        (dtls/handshake-finished? s-eng))
+                                   (let [plain (b/utf8->bytes "lossy-udp-retransmit-ok")
+                                         w1 (dtls/wrap-app-data c-eng plain)
+                                         u1 (dtls/unwrap-packet s-eng (:bytes w1))
+                                         w2 (dtls/wrap-app-data s-eng plain)
+                                         u2 (dtls/unwrap-packet c-eng (:bytes w2))]
+                                     (and (= :ok (:status w1))
+                                          (= :ok (:status u1))
+                                          (bytes= plain (:bytes u1))
+                                          (= :ok (:status w2))
+                                          (= :ok (:status u2))
+                                          (bytes= plain (:bytes u2))))
+
+                                   (>= rounds 24)
+                                   false
+
+                                   (seq c->s)
+                                   (let [raw-s (reduce (fn [acc p]
+                                                         (into acc (:packets (dtls/handshake-step s-eng p))))
+                                                       []
+                                                       c->s)
+                                         raw-s (if (and reverse-s1? (not dropped-s1?) (> (count raw-s) 1))
+                                                 (vec (reverse raw-s))
+                                                 raw-s)
+                                         out-s (if (and (seq raw-s) (not dropped-s1?))
+                                                 (drop-one raw-s (mod drop-s1 (count raw-s)))
+                                                 raw-s)]
+                                     (recur (inc rounds) [] (into s->c out-s) (or dropped-s1? (boolean (seq raw-s))) dropped-c2?))
+
+                                   (seq s->c)
+                                   (let [raw-c (reduce (fn [acc p]
+                                                         (into acc (:packets (dtls/handshake-step c-eng p))))
+                                                       []
+                                                       s->c)
+                                         out-c (if (and (seq raw-c) (not dropped-c2?))
+                                                 (drop-one raw-c (mod drop-c2 (count raw-c)))
+                                                 raw-c)]
+                                     (recur (inc rounds) (into c->s out-c) [] dropped-s1? (or dropped-c2? (boolean (seq raw-c)))))
+
+                                   ;; Stall detected due to dropped packet: trigger handle-timeout retransmission!
+                                   :else
+                                   (let [rc (:packets (dtls/handle-timeout c-eng (* rounds 1000)))
+                                         rs (:packets (dtls/handle-timeout s-eng (* rounds 1000)))]
+                                     (if (and (empty? rc) (empty? rs))
+                                       false
+                                       (recur (inc rounds) rc rs dropped-s1? dropped-c2?))))))))]
+      (is (:result res) (pr-str res)))))
+
+(deftest dtls13-axiom-l1-to-l4-closures-test
+  (testing "Axiom seq 1901 L1: client :rx-acks records decoded {:epoch 2 :seq ...} from server ACK (not nil)"
+    (let [c-cert (dtls/generate-cert)
+          s-cert (dtls/generate-cert)
+          c-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert c-cert))
+                           :priv-key (:key c-cert)}
+                     :cljs (dtls/create-ssl-context (:cert c-cert) (:key c-cert)))
+          s-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert s-cert))
+                           :priv-key (:key s-cert)}
+                     :cljs (dtls/create-ssl-context (:cert s-cert) (:key s-cert)))
+          c0 (dtls13/init-dtls13-state (assoc c-creds :client-mode true))
+          s0 (dtls13/init-dtls13-state (assoc s-creds :client-mode false))
+          [c1 ch-pkts _] (dtls13/step-dtls13 c0 b/empty-bytes)
+          [s1 s-flight _] (reduce (fn [[st pkts _] p]
+                                    (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                                      [st' (into pkts p') a']))
+                                  [s0 [] b/empty-bytes] ch-pkts)
+          [c2 c-flight _] (reduce (fn [[st pkts _] p]
+                                    (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                                      [st' (into pkts p') a']))
+                                  [c1 [] b/empty-bytes] s-flight)
+          [_ s-ack _] (reduce (fn [[st pkts _] p]
+                                (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                                  [st' (into pkts p') a']))
+                              [s1 [] b/empty-bytes] c-flight)
+          [c3 _ _] (reduce (fn [[st pkts _] p]
+                             (let [[st' p' a'] (dtls13/step-dtls13 st p)]
+                               [st' (into pkts p') a']))
+                           [c2 [] b/empty-bytes] s-ack)]
+      (is (seq (:rx-acks c3)))
+      (is (every? #(and (= 2 (:epoch %)) (integer? (:seq %))) (:rx-acks c3)))
+      (is (empty? (:last-flight-items c3)))))
+
+  (testing "Axiom seq 1901 L3: :dtls12-fallback wrap/unwrap normalize :status to :ok"
+    (let [c-cert (dtls/generate-cert)
+          s-cert (dtls/generate-cert)
+          c-ctx (dtls/create-ssl-context (:cert c-cert) (:key c-cert))
+          s-ctx (dtls/create-ssl-context (:cert s-cert) (:key s-cert))
+          c-eng (dtls/create-engine c-ctx true)
+          s-eng (dtls/create-engine s-ctx false {:dtls-version :auto})
+          _ (drive-handshake c-eng s-eng)
+          plain (b/utf8->bytes "fallback-status-ok")
+          w (dtls/wrap-app-data s-eng plain)
+          u (dtls/unwrap-packet s-eng (:bytes (dtls/wrap-app-data c-eng plain)))]
+      (is (= :ok (:status w)))
+      (is (= :ok (:status u)))
+      (is (bytes= plain (:bytes u)))))
+
+  (testing "Axiom seq 1901 L4: negotiation failure transitions cleanly to :phase :failed with counted :diagnostics"
+    (let [s-cert (dtls/generate-cert)
+          s-creds #?(:clj {:cert-der (.getEncoded ^java.security.cert.X509Certificate (:cert s-cert))
+                           :priv-key (:key s-cert)}
+                     :cljs (dtls/create-ssl-context (:cert s-cert) (:key s-cert)))
+          s0 (dtls13/init-dtls13-state (assoc s-creds
+                                              :client-mode false
+                                              :supported-groups [dtls13/GROUP-X25519MLKEM768]))
+          ch-body (dtls13/encode-client-hello-body {:random (b/alloc-bytes 32)
+                                                    :versions [dtls13/DTLS-VERSION-1-3]
+                                                    :groups [dtls13/GROUP-SECP256R1]
+                                                    :key-shares []})
+          ch-frag (first (dtls13/fragment-handshake-msg dtls13/HS-CLIENT-HELLO 0 ch-body dtls13/DEFAULT-MAX-DATAGRAM-BYTES))
+          ch-rec (dtls13/wrap-plaintext-record dtls13/CONTENT-TYPE-HANDSHAKE 0 0 ch-frag)
+          [s1 _ _] (dtls13/step-dtls13 s0 ch-rec)]
+      (is (= :failed (:phase s1)))
+      (is (seq (:diagnostics s1))))))

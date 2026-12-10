@@ -1596,14 +1596,18 @@
       (wrap-app-data [_ plain-bytes]
         (let [cur @st-atom]
           (if (= :dtls12-fallback (:mode cur))
-            (wrap-app-data (:fallback-engine cur) plain-bytes)
+            (let [res (wrap-app-data (:fallback-engine cur) plain-bytes)]
+              #?(:clj (update res :status #(if (= % SSLEngineResult$Status/OK) :ok %))
+                 :cljs res))
             (let [[s' res] (dtls13/wrap-dtls13-app-data (:state cur) plain-bytes)]
               (swap! st-atom assoc :state s')
               res))))
       (unwrap-packet [_ net-bytes]
         (let [cur @st-atom]
           (if (= :dtls12-fallback (:mode cur))
-            (unwrap-packet (:fallback-engine cur) net-bytes)
+            (let [res (unwrap-packet (:fallback-engine cur) net-bytes)]
+              #?(:clj (update res :status #(if (= % SSLEngineResult$Status/OK) :ok %))
+                 :cljs res))
             (let [[s' res] (dtls13/unwrap-dtls13-app-data (:state cur) net-bytes)]
               (swap! st-atom assoc :state s')
               res))))
@@ -1613,8 +1617,20 @@
             (when-let [fb (:fallback-engine cur)] (peer-fingerprint fb))
             (when-let [der (:peer-cert-der (:state cur))]
               (format-sha256-fingerprint der)))))
-      (handle-timeout [this _now-ms]
-        (handshake-step this b/empty-bytes)))))
+      (handle-timeout [_ now-ms]
+        (let [cur @st-atom]
+          (if (= :dtls12-fallback (:mode cur))
+            (handle-timeout (:fallback-engine cur) now-ms)
+            (let [[s' pkts] (dtls13/retransmit-dtls13-flight (:state cur))]
+              (swap! st-atom assoc :state s')
+              {:status (cond
+                         (= :finished (:phase s')) :finished
+                         (= :failed (:phase s')) :closed
+                         (seq pkts) :need-wrap
+                         :else :need-unwrap)
+               :finished? (= :finished (:phase s'))
+               :packets pkts
+               :app-data b/empty-bytes})))))))
 
 #?(:clj
    (defn create-engine

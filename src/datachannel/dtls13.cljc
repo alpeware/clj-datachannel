@@ -838,17 +838,21 @@
 (defn sign-certificate-verify
   "Signs RFC 8446 §4.4.3 CertificateVerify transcript using the local DTLS private key.
    Uses `ecdsa_secp256r1_sha256` (0x0403) for EC keys and RFC 8446 §4.2.3 `rsa_pss_rsae_sha256`
-   (0x0804, RSASSA-PSS SHA-256 / MGF1-SHA256 / saltLen=32) for RSA keys."
+   (0x0804, RSASSA-PSS SHA-256 / MGF1-SHA256 / saltLen=32) for RSA keys.
+   Returns `nil` fail-closed for unsupported key algorithms (e.g. Ed25519) instead of throwing."
   [priv-key server? transcript-hash]
   (let [msg (cert-verify-input server? transcript-hash)]
     #?(:clj
        (let [key-alg (.getAlgorithm ^java.security.PrivateKey priv-key)]
-         (if (= key-alg "EC")
+         (cond
+           (= key-alg "EC")
            (let [sig (java.security.Signature/getInstance "SHA256withECDSA")]
              (.initSign sig ^java.security.PrivateKey priv-key)
              (.update sig ^bytes msg)
              {:scheme SIG-ECDSA-SECP256R1-SHA256
               :sig (.sign sig)})
+
+           (= key-alg "RSA")
            (let [sig (java.security.Signature/getInstance "RSASSA-PSS")
                  pss (java.security.spec.PSSParameterSpec.
                       "SHA-256" "MGF1" java.security.spec.MGF1ParameterSpec/SHA256 32 1)]
@@ -856,20 +860,27 @@
              (.initSign sig ^java.security.PrivateKey priv-key)
              (.update sig ^bytes msg)
              {:scheme SIG-RSA-PSS-RSAE-SHA256
-              :sig (.sign sig)})))
+              :sig (.sign sig)})
+
+           :else nil))
        :cljs
        (let [ktype (.-asymmetricKeyType priv-key)]
-         (if (= ktype "ec")
+         (cond
+           (= ktype "ec")
            (let [sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg) priv-key)]
              {:scheme SIG-ECDSA-SECP256R1-SHA256
               :sig (js/Uint8Array. sig-buf)})
+
+           (= ktype "rsa")
            (let [consts (.-constants node-crypto)
                  sig-buf (.sign node-crypto "sha256" (js/Buffer.from msg)
                                 #js {:key priv-key
                                      :padding (.-RSA_PKCS1_PSS_PADDING consts)
                                      :saltLength (.-RSA_PSS_SALTLEN_DIGEST consts)})]
              {:scheme SIG-RSA-PSS-RSAE-SHA256
-              :sig (js/Uint8Array. sig-buf)}))))))
+              :sig (js/Uint8Array. sig-buf)})
+
+           :else nil)))))
 
 (defn verify-certificate-verify
   "Verifies RFC 8446 §4.4.3 CertificateVerify signature against peer's DER X.509 certificate.
@@ -1216,12 +1227,15 @@
         frags (fragment-handshake-msg msg-type mseq body DEFAULT-MAX-DATAGRAM-BYTES)]
     (loop [fs frags
            ep0-seq (:tx-ep0-seq state)
-           pkts []]
+           pkts []
+           items []]
       (if (empty? fs)
-        [(assoc state :tx-hs-seq (inc mseq) :tx-ep0-seq ep0-seq) pkts]
-        (recur (rest fs)
-               (inc ep0-seq)
-               (conj pkts (wrap-plaintext-record CONTENT-TYPE-HANDSHAKE 0 ep0-seq (first fs))))))))
+        [(assoc state :tx-hs-seq (inc mseq) :tx-ep0-seq ep0-seq) pkts items]
+        (let [f (first fs)]
+          (recur (rest fs)
+                 (inc ep0-seq)
+                 (conj pkts (wrap-plaintext-record CONTENT-TYPE-HANDSHAKE 0 ep0-seq f))
+                 (conj items {:epoch 0 :frag f})))))))
 
 (defn- emit-encrypted-hs-packets
   [state msg-type body]
@@ -1230,18 +1244,47 @@
         tx-keys (:tx-hs-keys state)]
     (loop [fs frags
            ep2-seq (:tx-ep2-seq state)
-           pkts []]
+           pkts []
+           items []]
       (if (empty? fs)
-        [(assoc state :tx-hs-seq (inc mseq) :tx-ep2-seq ep2-seq) pkts]
-        (recur (rest fs)
-               (inc ep2-seq)
-               (conj pkts (encode-unified-record {:epoch 2
-                                                  :seq-num ep2-seq
-                                                  :key (:key tx-keys)
-                                                  :iv (:iv tx-keys)
-                                                  :sn-key (:sn-key tx-keys)
-                                                  :content-type CONTENT-TYPE-HANDSHAKE
-                                                  :plaintext (first fs)})))))))
+        [(assoc state :tx-hs-seq (inc mseq) :tx-ep2-seq ep2-seq) pkts items]
+        (let [f (first fs)]
+          (recur (rest fs)
+                 (inc ep2-seq)
+                 (conj pkts (encode-unified-record {:epoch 2
+                                                    :seq-num ep2-seq
+                                                    :key (:key tx-keys)
+                                                    :iv (:iv tx-keys)
+                                                    :sn-key (:sn-key tx-keys)
+                                                    :content-type CONTENT-TYPE-HANDSHAKE
+                                                    :plaintext f}))
+                 (conj items {:epoch 2 :content-type CONTENT-TYPE-HANDSHAKE :plaintext f})))))))
+
+(defn retransmit-dtls13-flight
+  "Pure RFC 9147 §5.2 flight retransmission: re-wraps `:last-flight-items` with fresh,
+   monotonically increasing record sequence numbers (never reusing AEAD nonces) and
+   returns `[new-state packets]`."
+  [state]
+  (let [items (:last-flight-items state)]
+    (if (or (= :failed (:phase state)) (empty? items))
+      [state []]
+      (let [tx-keys (:tx-hs-keys state)]
+        (reduce (fn [[st pkts] item]
+                  (if (zero? (:epoch item))
+                    (let [s (:tx-ep0-seq st)
+                          pkt (wrap-plaintext-record CONTENT-TYPE-HANDSHAKE 0 s (:frag item))]
+                      [(assoc st :tx-ep0-seq (inc s)) (conj pkts pkt)])
+                    (let [s (:tx-ep2-seq st)
+                          pkt (encode-unified-record {:epoch 2
+                                                      :seq-num s
+                                                      :key (:key tx-keys)
+                                                      :iv (:iv tx-keys)
+                                                      :sn-key (:sn-key tx-keys)
+                                                      :content-type (:content-type item)
+                                                      :plaintext (:plaintext item)})]
+                      [(assoc st :tx-ep2-seq (inc s)) (conj pkts pkt)])))
+                [state []]
+                items)))))
 
 (defn init-dtls13-state
   "Initializes pure RFC 9147 DTLS 1.3 handshake + record state for client or server."
@@ -1263,6 +1306,10 @@
      :peer-cert-der nil
      :cert-verified? false
      :rx-acks []
+     :last-flight-items []
+     :last-ack-payload nil
+     :pending-ep2-hs {}
+     :rx-ep2-next-msg-seq 1
      :transcript []
      :tx-hs-seq 0
      :tx-ep0-seq 0
@@ -1304,21 +1351,22 @@
                (assoc :phase :wait-server-hello
                       :x25519-kp x-kp
                       :mlkem-kp kem-kp)
-               (append-transcript HS-CLIENT-HELLO ch-body))]
-    (emit-plaintext-hs-packets s1 HS-CLIENT-HELLO ch-body)))
+               (append-transcript HS-CLIENT-HELLO ch-body))
+        [s2 pkts items] (emit-plaintext-hs-packets s1 HS-CLIENT-HELLO ch-body)]
+    [(assoc s2 :last-flight-items items) pkts]))
 
 (defn- process-server-client-hello
   [state ch-body]
   (let [parsed (parse-client-hello-body ch-body)]
     (if-not (:ok? parsed)
-      [(update state :diagnostics conj (:diagnose parsed)) []]
+      [(assoc (update state :diagnostics conj (:diagnose parsed)) :phase :failed) []]
       (if-not (some #(= % DTLS-VERSION-1-3) (:versions parsed))
         [(assoc state :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) []]
         (let [neg (negotiate-dtls-params (:versions parsed) (:groups parsed)
                                          (:supported-versions state) (:supported-groups state))]
           (cond
             (not (:ok? neg))
-            [(update state :diagnostics conj (:diagnose neg)) []]
+            [(assoc (update state :diagnostics conj (:diagnose neg)) :phase :failed) []]
 
             (not= DTLS-VERSION-1-3 (:version neg))
             [(assoc state :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) []]
@@ -1344,7 +1392,7 @@
                                 (fail-diagnose :degenerate-x25519-secret)
                                 {:ok? true :shared-secret x-ss :server-share (:pub x-kp)})))]
               (if-not (:ok? kex-res)
-                [(update state :diagnostics conj (:diagnose kex-res)) []]
+                [(assoc (update state :diagnostics conj (:diagnose kex-res)) :phase :failed) []]
                 (let [sh-body (encode-server-hello-body {:random (random-bytes 32)
                                                          :group grp
                                                          :key-exchange (:server-share kex-res)})
@@ -1361,26 +1409,29 @@
                                 :schedule sched
                                 :tx-hs-keys s-hs-keys
                                 :rx-hs-keys c-hs-keys)
-                      [s3 pkts-sh] (emit-plaintext-hs-packets s2 HS-SERVER-HELLO sh-body)
+                      [s3 pkts-sh items-sh] (emit-plaintext-hs-packets s2 HS-SERVER-HELLO sh-body)
                       ee-body (b/bytes-from-seq [0x00 0x00])
                       s4 (append-transcript s3 HS-ENCRYPTED-EXTENSIONS ee-body)
-                      [s5 pkts-ee] (emit-encrypted-hs-packets s4 HS-ENCRYPTED-EXTENSIONS ee-body)
+                      [s5 pkts-ee items-ee] (emit-encrypted-hs-packets s4 HS-ENCRYPTED-EXTENSIONS ee-body)
                       cert-body (encode-certificate-body (:cert-der s5))
                       s6 (append-transcript s5 HS-CERTIFICATE cert-body)
-                      [s7 pkts-cert] (emit-encrypted-hs-packets s6 HS-CERTIFICATE cert-body)
-                      cv-sig (sign-certificate-verify (:priv-key s7) true (transcript-hash s7))
-                      cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
-                      s8 (append-transcript s7 HS-CERTIFICATE-VERIFY cv-body)
-                      [s9 pkts-cv] (emit-encrypted-hs-packets s8 HS-CERTIFICATE-VERIFY cv-body)
-                      fin-body (compute-finished-verify-data (:server-hs-traffic-secret sched) (transcript-hash s9))
-                      s10 (append-transcript s9 HS-FINISHED fin-body)
-                      [s11 pkts-fin] (emit-encrypted-hs-packets s10 HS-FINISHED fin-body)
-                      app-secrets (derive-app-traffic-secrets (:master-secret sched) (transcript-hash s11))
-                      s12 (assoc s11
-                                 :phase :wait-client-finished
-                                 :tx-app-keys (derive-traffic-keys (:server-app-secret app-secrets))
-                                 :rx-app-keys (derive-traffic-keys (:client-app-secret app-secrets)))]
-                  [s12 (vec (concat pkts-sh pkts-ee pkts-cert pkts-cv pkts-fin))])))))))))
+                      [s7 pkts-cert items-cert] (emit-encrypted-hs-packets s6 HS-CERTIFICATE cert-body)
+                      cv-sig (sign-certificate-verify (:priv-key s7) true (transcript-hash s7))]
+                  (if-not cv-sig
+                    [(assoc (update s7 :diagnostics conj {:effect :diagnose :reason :unsupported-key-algorithm}) :phase :failed) []]
+                    (let [cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
+                          s8 (append-transcript s7 HS-CERTIFICATE-VERIFY cv-body)
+                          [s9 pkts-cv items-cv] (emit-encrypted-hs-packets s8 HS-CERTIFICATE-VERIFY cv-body)
+                          fin-body (compute-finished-verify-data (:server-hs-traffic-secret sched) (transcript-hash s9))
+                          s10 (append-transcript s9 HS-FINISHED fin-body)
+                          [s11 pkts-fin items-fin] (emit-encrypted-hs-packets s10 HS-FINISHED fin-body)
+                          app-secrets (derive-app-traffic-secrets (:master-secret sched) (transcript-hash s11))
+                          s12 (assoc s11
+                                     :phase :wait-client-finished
+                                     :last-flight-items (vec (concat items-sh items-ee items-cert items-cv items-fin))
+                                     :tx-app-keys (derive-traffic-keys (:server-app-secret app-secrets))
+                                     :rx-app-keys (derive-traffic-keys (:client-app-secret app-secrets)))]
+                      [s12 (vec (concat pkts-sh pkts-ee pkts-cert pkts-cv pkts-fin))])))))))))))
 
 (defn- process-client-server-hello
   [state sh-body]
@@ -1465,30 +1516,88 @@
                 (let [app-secrets (derive-app-traffic-secrets (get-in s1 [:schedule :master-secret]) (transcript-hash s1))
                       cert-body (encode-certificate-body (:cert-der s1))
                       s2 (append-transcript s1 HS-CERTIFICATE cert-body)
-                      [s3 pkts-cert] (emit-encrypted-hs-packets s2 HS-CERTIFICATE cert-body)
-                      cv-sig (sign-certificate-verify (:priv-key s3) false (transcript-hash s3))
-                      cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
-                      s4 (append-transcript s3 HS-CERTIFICATE-VERIFY cv-body)
-                      [s5 pkts-cv] (emit-encrypted-hs-packets s4 HS-CERTIFICATE-VERIFY cv-body)
-                      c-fin-body (compute-finished-verify-data (get-in s5 [:schedule :client-hs-traffic-secret]) (transcript-hash s5))
-                      s6 (append-transcript s5 HS-FINISHED c-fin-body)
-                      [s7 pkts-fin] (emit-encrypted-hs-packets s6 HS-FINISHED c-fin-body)
-                      s8 (assoc s7
-                                :phase :finished
-                                :tx-app-keys (derive-traffic-keys (:client-app-secret app-secrets))
-                                :rx-app-keys (derive-traffic-keys (:server-app-secret app-secrets)))]
-                  [s8 (vec (concat pkts-cert pkts-cv pkts-fin))])
-                ;; Server received valid Client Finished -> emit epoch-2 ACK & finish!
-                (let [ack-rec (encode-unified-record {:epoch 2
+                      [s3 pkts-cert items-cert] (emit-encrypted-hs-packets s2 HS-CERTIFICATE cert-body)
+                      cv-sig (sign-certificate-verify (:priv-key s3) false (transcript-hash s3))]
+                  (if-not cv-sig
+                    [(assoc (update s3 :diagnostics conj {:effect :diagnose :reason :unsupported-key-algorithm}) :phase :failed) []]
+                    (let [cv-body (encode-cert-verify-body (:scheme cv-sig) (:sig cv-sig))
+                          s4 (append-transcript s3 HS-CERTIFICATE-VERIFY cv-body)
+                          [s5 pkts-cv items-cv] (emit-encrypted-hs-packets s4 HS-CERTIFICATE-VERIFY cv-body)
+                          c-fin-body (compute-finished-verify-data (get-in s5 [:schedule :client-hs-traffic-secret]) (transcript-hash s5))
+                          s6 (append-transcript s5 HS-FINISHED c-fin-body)
+                          [s7 pkts-fin items-fin] (emit-encrypted-hs-packets s6 HS-FINISHED c-fin-body)
+                          s8 (assoc s7
+                                    :phase :finished
+                                    :last-flight-items (vec (concat items-cert items-cv items-fin))
+                                    :tx-app-keys (derive-traffic-keys (:client-app-secret app-secrets))
+                                    :rx-app-keys (derive-traffic-keys (:server-app-secret app-secrets)))]
+                      [s8 (vec (concat pkts-cert pkts-cv pkts-fin))])))
+                ;; Server received valid Client Finished -> emit epoch-2 ACK, clear flight & finish!
+                (let [ack-payload (encode-ack-record [{:epoch 2 :seq (dec (:rx-ep2-next-seq s1))}])
+                      ack-rec (encode-unified-record {:epoch 2
                                                       :seq-num (:tx-ep2-seq s1)
                                                       :key (get-in s1 [:tx-hs-keys :key])
                                                       :iv (get-in s1 [:tx-hs-keys :iv])
                                                       :sn-key (get-in s1 [:tx-hs-keys :sn-key])
                                                       :content-type CONTENT-TYPE-ACK
-                                                      :plaintext (encode-ack-record [{:epoch 2 :seq (dec (:rx-ep2-next-seq s1))}])})]
-                  [(assoc s1 :phase :finished :tx-ep2-seq (inc (:tx-ep2-seq s1))) [ack-rec]]))))))
+                                                      :plaintext ack-payload})]
+                  [(assoc s1
+                          :phase :finished
+                          :last-flight-items []
+                          :last-ack-payload ack-payload
+                          :tx-ep2-seq (inc (:tx-ep2-seq s1)))
+                   [ack-rec]]))))))
 
       :else [state []])))
+
+(defn- drain-pending-ep2-hs
+  [state]
+  (loop [st state
+         pkts []]
+    (let [expected (:rx-ep2-next-msg-seq st)
+          msg (get-in st [:pending-ep2-hs expected])]
+      (if (or (nil? msg) (= :failed (:phase st)))
+        [st pkts]
+        (let [st1 (-> st
+                      (update :pending-ep2-hs dissoc expected)
+                      (assoc :rx-ep2-next-msg-seq (inc expected)))
+              [st2 p2] (process-encrypted-hs-msg st1 msg)]
+          (recur st2 (into pkts p2)))))))
+
+(defn- ingest-ep2-completed-msgs
+  [state completed]
+  (reduce (fn [[st pkts app] {:keys [msg-seq] :as msg}]
+            (let [expected (:rx-ep2-next-msg-seq st)]
+              (cond
+                (= :failed (:phase st))
+                [st pkts app]
+
+                (< msg-seq expected)
+                ;; Duplicate retransmit of already-processed handshake message
+                (if (and (not (:client-mode st))
+                         (= :finished (:phase st))
+                         (:last-ack-payload st)
+                         (= HS-FINISHED (:msg-type msg)))
+                  (let [ack-rec (encode-unified-record {:epoch 2
+                                                        :seq-num (:tx-ep2-seq st)
+                                                        :key (get-in st [:tx-hs-keys :key])
+                                                        :iv (get-in st [:tx-hs-keys :iv])
+                                                        :sn-key (get-in st [:tx-hs-keys :sn-key])
+                                                        :content-type CONTENT-TYPE-ACK
+                                                        :plaintext (:last-ack-payload st)})]
+                    [(update st :tx-ep2-seq inc) (conj pkts ack-rec) app])
+                  [st pkts app])
+
+                (and (nil? (get-in st [:pending-ep2-hs msg-seq]))
+                     (>= (count (:pending-ep2-hs st)) MAX-FRAG-CACHE-ENTRIES))
+                [(update st :diagnostics conj {:effect :diagnose :reason :ep2-hs-queue-overflow}) pkts app]
+
+                :else
+                (let [st1 (assoc-in st [:pending-ep2-hs msg-seq] msg)
+                      [st2 p2] (drain-pending-ep2-hs st1)]
+                  [st2 (into pkts p2) app]))))
+          [state [] b/empty-bytes]
+          completed))
 
 (defn step-dtls13
   "Pure RFC 9147 DTLS 1.3 state machine step: ingests a single incoming UDP datagram
@@ -1522,16 +1631,16 @@
                     (if-not (:ok? ing)
                       [(update s1 :diagnostics conj (:diagnose ing)) [] b/empty-bytes]
                       (let [s2 (assoc s1 :reassembler-ep2 (:reassembler ing))]
-                        (reduce (fn [[st pkts app] msg]
-                                  (let [[st' p'] (process-encrypted-hs-msg st msg)]
-                                    [st' (into pkts p') app]))
-                                [s2 [] b/empty-bytes]
-                                (:completed ing)))))
+                        (ingest-ep2-completed-msgs s2 (:completed ing)))))
 
                   (= CONTENT-TYPE-ACK (:content-type dec-r))
                   (let [ack-res (decode-ack-record (:plaintext dec-r))]
                     (if (:ok? ack-res)
-                      [(update s1 :rx-acks into (:acks ack-res)) [] b/empty-bytes]
+                      [(-> s1
+                           (update :rx-acks into (:record-numbers ack-res))
+                           (assoc :last-flight-items []))
+                       []
+                       b/empty-bytes]
                       [(update s1 :diagnostics conj (:diagnose ack-res)) [] b/empty-bytes]))
 
                   :else
@@ -1543,7 +1652,9 @@
                                                              :next-rx-seq (:rx-ep3-next-seq state)))]
             (if-not (:ok? dec-r)
               [(update state :diagnostics conj (:diagnose dec-r)) [] b/empty-bytes]
-              (let [s1 (assoc state :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r))))]
+              (let [s1 (assoc state
+                              :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r)))
+                              :last-flight-items [])]
                 [s1 [] (if (= CONTENT-TYPE-APP-DATA (:content-type dec-r))
                          (:plaintext dec-r)
                          b/empty-bytes)])))
@@ -1571,13 +1682,21 @@
                 (reduce (fn [[st pkts app] {:keys [msg-type body]}]
                           (cond
                             (and (not (:client-mode st)) (= msg-type HS-CLIENT-HELLO))
-                            (let [[st' p'] (process-server-client-hello st body)]
-                              [st' (into pkts p') app])
+                            (cond
+                              (= :init (:phase st))
+                              (let [[st' p'] (process-server-client-hello st body)]
+                                [st' (into pkts p') app])
 
-                            (and (:client-mode st) (= msg-type HS-HELLO-VERIFY-REQUEST))
+                              (= :wait-client-finished (:phase st))
+                              (let [[st' p'] (retransmit-dtls13-flight st)]
+                                [st' (into pkts p') app])
+
+                              :else [st pkts app])
+
+                            (and (:client-mode st) (= :wait-server-hello (:phase st)) (= msg-type HS-HELLO-VERIFY-REQUEST))
                             [(assoc st :phase :fallback-dtls12 :negotiated-version DTLS-VERSION-1-2) pkts app]
 
-                            (and (:client-mode st) (= msg-type HS-SERVER-HELLO))
+                            (and (:client-mode st) (= :wait-server-hello (:phase st)) (= msg-type HS-SERVER-HELLO))
                             (let [[st' p'] (process-client-server-hello st body)]
                               [st' (into pkts p') app])
 
@@ -1610,7 +1729,9 @@
                                                         :epoch 3
                                                         :next-rx-seq (:rx-ep3-next-seq state)))]
       (if (:ok? dec-r)
-        [(assoc state :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r))))
+        [(assoc state
+                :rx-ep3-next-seq (inc (max (:rx-ep3-next-seq state) (:seq-num dec-r)))
+                :last-flight-items [])
          {:status :ok :bytes (:plaintext dec-r)}]
         [(update state :diagnostics conj (:diagnose dec-r))
          {:status :error :error (:error dec-r) :bytes nil}]))
