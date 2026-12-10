@@ -42,7 +42,20 @@
           n1 (dtls13/build-record-nonce iv 0x010203040506)]
       (is (= "000102030405060708090a0b" (b/bytes->hex n0)))
       ;; Bytes 4..5 MUST stay unchanged (XORed with 0x0000, NOT epoch!), bytes 6..11 XORed with 010203040506
-      (is (= "00010203040507050b0d0f0d" (b/bytes->hex n1))))))
+      (is (= "00010203040507050b0d0f0d" (b/bytes->hex n1)))))
+
+  (testing "RFC 9147 §5.9 HKDF-Expand-Label MUST use 6-byte \"dtls13\" prefix (no trailing space), never \"tls13 \""
+    (let [secret (hex->bytes "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+          ;; Expected HkdfLabel for length=16, label="dtls13sn" (len=8), context="" (len=0):
+          ;; 0x00 0x10 || 0x08 || "dtls13sn" (64746c733133736e) || 0x00
+          expected-info (hex->bytes "00100864746c733133736e00")
+          expected-sn (dtls13/hkdf-expand secret expected-info 16)
+          actual-sn (dtls13/hkdf-expand-label secret "sn" b/empty-bytes 16)
+          ;; Also verify TLS 1.3 ("tls13 sn") produces a DIFFERENT key (cross-protocol separation)
+          tls13-info (hex->bytes "001008746c73313320736e00")
+          tls13-sn (dtls13/hkdf-expand secret tls13-info 16)]
+      (is (= (b/bytes->hex expected-sn) (b/bytes->hex actual-sn)))
+      (is (not= (b/bytes->hex tls13-sn) (b/bytes->hex actual-sn))))))
 
 (deftest prop-dtls13-unified-record-roundtrip-and-tamper-fail-closed
   (testing "RFC 9147 unified record layer roundtrips with sn_key masking and fails closed on tamper"

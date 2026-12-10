@@ -95,8 +95,8 @@
                                              :content-type dtls13/CONTENT-TYPE-APP-DATA
                                              :plaintext plain})
           dec-res (dtls13/decode-unified-record rec (assoc keys-map :epoch 2 :next-rx-seq 42))]
-      ;; Exact cross-runtime deterministic wire hex (JVM == Node.js bit-for-bit!)
-      (is (= "2ed403001d14ca4101aab870eaff23929f2822b38bf459fdb9c0ed3ef6e77e6c0204"
+      ;; Exact cross-runtime deterministic RFC 9147 §5.9 ("dtls13") wire hex (JVM == Node.js bit-for-bit!)
+      (is (= "2ed206001de90e6b5eb645c115744c53739db204839f4662924fc21aff4678908792"
              (b/bytes->hex rec)))
       (is (true? (:ok? dec-res)))
       (is (= 2 (:epoch dec-res)))

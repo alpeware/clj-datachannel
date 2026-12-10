@@ -175,10 +175,10 @@
               (recur (inc i) t-i (conj acc t-i)))))))))
 
 (defn hkdf-expand-label
-  "RFC 8446 §7.1 / RFC 9147 HKDF-Expand-Label(Secret, Label, Context, Length)
-   with mandatory `\"tls13 \"` prefix."
+  "RFC 9147 §5.9 / RFC 8446 §7.1 HKDF-Expand-Label(Secret, Label, Context, Length)
+   with mandatory 6-byte `\"dtls13\"` prefix (no trailing space, distinct from TLS 1.3's `\"tls13 \"`)."
   [secret label context length]
-  (let [full-label (b/utf8->bytes (str "tls13 " label))
+  (let [full-label (b/utf8->bytes (str "dtls13" label))
         ctx-bs (or context b/empty-bytes)
         llen (b/blength full-label)
         clen (b/blength ctx-bs)
