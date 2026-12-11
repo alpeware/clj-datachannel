@@ -1,5 +1,6 @@
 (ns datachannel.core
-  (:require [datachannel.buffer :as b]
+  (:require [clojure.string :as str]
+            [datachannel.buffer :as b]
             [datachannel.chunks :as chunks]
             [datachannel.dcep :as dcep]
             [datachannel.dtls :as dtls]
@@ -430,7 +431,10 @@
                             {:new-state state :network-out (vec packets) :app-events [{:type :dtls-handshake-progress}]}))
                         {:new-state state :network-out (vec packets) :app-events [{:type :dtls-handshake-progress}]}))))
                 (catch #?(:clj Exception :cljs :default) e
-                  (let [err-msg (or (ex-message e) "DTLS Handshake Error")]
+                  (let [raw-msg (ex-message e)
+                        err-msg (if (and (string? raw-msg) (not (str/blank? raw-msg)))
+                                  raw-msg
+                                  "DTLS Handshake Error")]
                     {:new-state (assoc state :state :closed)
                      :network-out []
                      :app-events [{:type :on-error :message err-msg} {:type :on-close}]})))))

@@ -528,6 +528,21 @@
           res (dc/handle-receive c0 (b/bytes-from-seq [22 3 253 0 0 0 0 0 0 0 1 0 1 1]) 2000)
           err-evt (first (filter #(= (:type %) :on-error) (:app-events res)))]
       (is (= :closed (:state (:new-state res))))
+      (is (= "DTLS Handshake Error" (:message err-evt))))
+    (let [blank-engine (reify dtls/IDtlsEngine
+                         (begin-handshake! [_] [])
+                         (handshake-finished? [_] false)
+                         (handshake-step [_ _] (throw (ex-info "   " {})))
+                         (wrap-app-data [_ _] {:status :ok :bytes b/empty-bytes})
+                         (unwrap-packet [_ _] {:status :ok :bytes b/empty-bytes})
+                         (peer-fingerprint [_] nil)
+                         (handle-timeout [_ _] {:status :need-unwrap :finished? false :packets [] :app-data b/empty-bytes}))
+          c0 (dc/create-connection {:remote-fingerprint "EXPECTED:FP"
+                                    :dtls/engine blank-engine}
+                                   true)
+          res (dc/handle-receive c0 (b/bytes-from-seq [22 3 253 0 0 0 0 0 0 0 1 0 1 1]) 2000)
+          err-evt (first (filter #(= (:type %) :on-error) (:app-events res)))]
+      (is (= :closed (:state (:new-state res))))
       (is (= "DTLS Handshake Error" (:message err-evt)))))
 
   (testing "M2b: Real DTLS 1.2 engine (SSLEngine on JVM, node:crypto DTLS 1.2 on Node.js) + full SCTP/DCEP E2E + datachannel.api"
