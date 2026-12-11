@@ -430,7 +430,7 @@
                             {:new-state state :network-out (vec packets) :app-events [{:type :dtls-handshake-progress}]}))
                         {:new-state state :network-out (vec packets) :app-events [{:type :dtls-handshake-progress}]}))))
                 (catch #?(:clj Exception :cljs :default) e
-                  (let [err-msg (or (ex-message e) "DTLS Fingerprint Mismatch")]
+                  (let [err-msg (or (ex-message e) "DTLS Handshake Error")]
                     {:new-state (assoc state :state :closed)
                      :network-out []
                      :app-events [{:type :on-error :message err-msg} {:type :on-close}]})))))
